@@ -24,6 +24,7 @@ struct QuotaState {
     started_at: i64,
     months: BTreeMap<i64, u64>,
     month: i64,
+    month_end: i64,
     cancel: CancellationToken,
 }
 impl QuotaState {
@@ -34,7 +35,9 @@ impl QuotaState {
         self.limit.is_some_and(|limit| self.used() >= limit)
     }
     fn refresh(&mut self, now: i64) {
-        self.month = period(now).0;
+        if now < self.month || now >= self.month_end {
+            (self.month, self.month_end) = period(now);
+        }
         if self.exhausted() {
             self.cancel.cancel();
         } else if self.cancel.is_cancelled() {
@@ -63,7 +66,7 @@ impl Quota {
             .limit
             .map(|limit| limit.saturating_sub(current.used()))
             .unwrap_or(u64::MAX)
-            .min(u64::from(requested).min(1024 * 1024));
+            .min(u64::from(requested.min(nexo_tunnel::transfer::MAX_GRANT)));
         if amount == 0 {
             return Ok((String::new(), 0));
         }
@@ -106,19 +109,23 @@ impl Quota {
         }
         let delta_origin = to_origin - old_origin;
         let delta_public = to_public - old_public;
-        let used = current
-            .months
-            .get(&month)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(if finished {
-                reserved - to_origin - to_public
-            } else {
-                0
-            });
+        // 迟到的旧月预算可能已从内存淘汰。必须基于原月账本归还，不能清零其他消费。
+        let previous = match current.months.get(&month) {
+            Some(value) => *value,
+            None => db.query_row(
+                "SELECT used_bytes FROM traffic_quota_months WHERE tenant_id=?1 AND month=?2",
+                params![tenant, month],
+                |r| r.get(0),
+            )?,
+        };
+        let used = previous.saturating_sub(if finished {
+            reserved - to_origin - to_public
+        } else {
+            0
+        });
         let tx = db.unchecked_transaction()?;
         tx.execute(
-            "UPDATE relay_budgets SET to_origin=?2,to_public=?3,finished=?4 WHERE id=?1",
+            "UPDATE relay_budgets SET to_origin=?2,to_public=?3,finished=?4,finished_at=CASE WHEN ?4 THEN unixepoch() END WHERE id=?1",
             params![id, to_origin, to_public, finished],
         )?;
         tx.execute("INSERT INTO traffic_quota_months VALUES(?1,?2,?3) ON CONFLICT(tenant_id,month) DO UPDATE SET used_bytes=excluded.used_bytes",params![tenant,month,used])?;
@@ -317,11 +324,13 @@ fn load(db: &Connection, tenant: &str) -> Result<Quota> {
         .prepare("SELECT month,used_bytes FROM traffic_quota_months WHERE tenant_id=?1")?
         .query_map([tenant], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let (month, month_end) = period(unix_now());
     let mut state = QuotaState {
         limit,
         started_at,
         months,
-        month: period(unix_now()).0,
+        month,
+        month_end,
         cancel: CancellationToken::new(),
     };
     state.refresh(unix_now());
@@ -334,9 +343,13 @@ pub(super) fn flush(db: &Connection, batch: &[(String, i64, u64)], now: i64) -> 
         db.execute("INSERT INTO traffic_quota_months SELECT id,?2,?3 FROM tenants WHERE id=?1 ON CONFLICT(tenant_id,month) DO UPDATE SET used_bytes=excluded.used_bytes", params![tenant, month, used])?;
     }
     db.execute(
-        "DELETE FROM traffic_quota_months WHERE month<?1",
+        "DELETE FROM traffic_quota_months WHERE month<?1 AND NOT EXISTS(SELECT 1 FROM relay_budgets b WHERE b.tenant_id=traffic_quota_months.tenant_id AND b.month=traffic_quota_months.month AND b.finished=0)",
         [period(now - 90 * 86400).0],
     )?;
+    // 按最终结算时间保留七天幂等窗口。每次采样限量清理，不按预留月份推断失联预算已结束。
+    for table in ["relay_budgets", "node_traffic_budgets"] {
+        db.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE finished=1 AND finished_at<?1 ORDER BY finished_at LIMIT 2048)"),[now-7*86400])?;
+    }
     Ok(())
 }
 

@@ -113,6 +113,28 @@ fn latency_filters_other_workspaces_and_marks_stale_and_revoked() {
 }
 
 #[tokio::test]
+async fn node_detail_uses_current_service_quality_only() {
+    let (state, headers, _, _) = crate::service_update_tests::fixture();
+    state.db.lock().unwrap().execute_batch("UPDATE relay_nodes SET connections=32 WHERE id='a';
+        UPDATE tunnels SET distribution_mode='latency' WHERE id='service';
+        INSERT INTO relay_selection VALUES('service','a',unixepoch(),'首次选择健康入口');
+        INSERT INTO relay_latency(device_id,node_id,rtt_ms,checked_at,samples,jitter_ms) VALUES('agent','a',30,unixepoch(),4,8);
+        UPDATE relay_public_health SET failures=1 WHERE node_id='a';").unwrap();
+    let read = || detail(State(state.clone()), headers.clone(), Path("a".into()));
+    let node = read().await.unwrap().0;
+    assert_eq!(node["latencies"][0]["jitter_ms"], 8);
+    assert_eq!(node["services"][0]["quality_score"], 55);
+    assert_eq!(node["services"][0]["selection_reason"], "首次选择健康入口");
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE relay_latency SET checked_at=0", [])
+        .unwrap();
+    assert!(read().await.unwrap().0["services"][0]["quality_score"].is_null());
+}
+
+#[tokio::test]
 async fn removal_of_group_detaches_other_users_services_and_keeps_only_independent_grants() {
     let (state, admin) = crate::tests::domain_fixture();
     let alice = tenant(&state, "alice");

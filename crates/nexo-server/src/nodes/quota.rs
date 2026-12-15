@@ -168,12 +168,12 @@ pub fn reserve(
     if !allowed || q.exhausted || q.revision != quota_revision || q.period_start != month {
         return Ok((String::new(), 0));
     }
-    let amount =
-        u64::from(requested)
-            .min(256 * 1024)
-            .min(q.remaining_bytes.unwrap_or(
-                MAX_BYTES.saturating_sub(q.used_bytes.saturating_add(q.reserved_bytes)),
-            ));
+    let amount = u64::from(requested)
+        .min(nexo_tunnel::transfer::MAX_GRANT.into())
+        .min(
+            q.remaining_bytes
+                .unwrap_or(MAX_BYTES.saturating_sub(q.used_bytes.saturating_add(q.reserved_bytes))),
+        );
     if amount == 0 {
         return Ok((String::new(), 0));
     }
@@ -212,7 +212,7 @@ pub fn settle(
         0
     };
     tx.execute(
-        "UPDATE node_traffic_budgets SET to_origin=?2,to_public=?3,finished=?4 WHERE id=?1",
+        "UPDATE node_traffic_budgets SET to_origin=?2,to_public=?3,finished=?4,finished_at=CASE WHEN ?4 THEN unixepoch() END WHERE id=?1",
         params![id, origin, public, finished],
     )?;
     tx.execute("UPDATE node_traffic_months SET used_bytes=used_bytes+?3,reserved_bytes=reserved_bytes-?3-?4 WHERE node_id=?1 AND month=?2",params![node,month,delta,returned])?;

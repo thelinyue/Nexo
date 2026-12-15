@@ -7,7 +7,7 @@ use std::{collections::HashSet, time::Duration};
 // 已配置 DNS 凭据的内置服务也维护独立 A，避免沿用指向其他节点的泛域名。
 // DNS 状态记录保存管理意图；新接管和历史恢复只处理启用中的域名穿透，已有记录仍独立进入停用清理。
 // 首次接管不包含 IPv6 直连服务，其 A/AAAA 继续由直连协调器管理。
-const MANAGED_SERVICES: &str = "SELECT t.id FROM tunnels t WHERE
+pub(super) const MANAGED_SERVICES: &str = "SELECT t.id FROM tunnels t WHERE
     EXISTS(SELECT 1 FROM service_nodes s WHERE s.service_id=t.id AND s.node_id!='local')
     OR EXISTS(SELECT 1 FROM relay_dns_records r WHERE r.service_id=t.id)
     OR EXISTS(SELECT 1 FROM relay_dns_originals r WHERE r.service_id=t.id)
@@ -224,7 +224,32 @@ pub async fn sync(state: &AppState, id: &str) -> Result<()> {
                 |r| r.get::<_, bool>(0),
             )?;
             if healthy {
-                let latency = db.query_row("SELECT l.rtt_ms FROM relay_latency l JOIN tunnels t ON t.device_id=l.device_id WHERE t.id=?1 AND l.node_id=?2 AND l.checked_at>?3 AND l.samples>=3",params![id,target.node,unix_now()-45],|r|r.get::<_,u32>(0)).optional()?;
+                let latency = db
+                    .query_row(
+                        "SELECT l.rtt_ms,l.jitter_ms,n.connections,p.failures FROM relay_latency l
+                    JOIN tunnels t ON t.device_id=l.device_id JOIN relay_nodes n ON n.id=l.node_id
+                    JOIN relay_public_health p ON p.node_id=n.id AND p.service_id=t.id
+                    WHERE t.id=?1 AND l.node_id=?2 AND l.checked_at>?3 AND l.samples>=3",
+                        params![id, target.node, unix_now() - 45],
+                        |r| {
+                            let rtt = r.get(0)?;
+                            if observed.distribution_mode != "latency" {
+                                return Ok(rtt);
+                            }
+                            let connections = if target.node == "local" {
+                                state.tunnel_runtime.connection_count() as u64
+                            } else {
+                                r.get(2)?
+                            };
+                            Ok(super::selection::score(
+                                rtt,
+                                r.get(1)?,
+                                connections,
+                                r.get(3)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
                 candidates.push(super::selection::Candidate {
                     id: target.node.clone(),
                     address: target.address.clone(),

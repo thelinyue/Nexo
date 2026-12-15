@@ -1,9 +1,9 @@
 //! 节点本机两条业务路径共用预算泵；每次成功写入才消耗，取消时 Drop 提交最终累计量。
 //! 预算只保存在当前连接内，不写回本机磁盘；控制器已持久化的未结算占用不会因重启消失。
 use super::*;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 
-struct Grant {
+pub(super) struct Grant {
     id: String,
     remaining: u64,
     origin: u64,
@@ -21,49 +21,86 @@ impl Drop for Grant {
     }
 }
 
-async fn acquire(runtime: &Runtime, service: &wire::Service, q: &wire::NodeQuota) -> Result<Grant> {
-    let reports = runtime
-        .usage
-        .lock()
-        .await
-        .clone()
-        .context("节点流量结算通道不可用")?;
+impl nexo_tunnel::transfer::Credit for Grant {
+    fn remaining(&self) -> u64 {
+        self.remaining
+    }
+    fn charge(&mut self, bytes: u64, to_origin: bool) {
+        self.remaining -= bytes;
+        if to_origin {
+            self.origin += bytes;
+        } else {
+            self.public += bytes;
+        }
+    }
+}
+
+/// 在控制通道收到响应时就持有预算，防止预取被取消、响应迟到或入队后无人接收时泄漏。
+pub(super) enum Reply {
+    Access(tokio::sync::oneshot::Sender<wire::Response>),
+    Budget(tokio::sync::oneshot::Sender<Option<Grant>>),
+}
+impl Reply {
+    pub(super) fn closed(&self) -> bool {
+        match self {
+            Self::Access(tx) => tx.is_closed(),
+            Self::Budget(tx) => tx.is_closed(),
+        }
+    }
+}
+pub(super) fn deliver(
+    reply: Option<Reply>,
+    response: wire::Response,
+    reports: &mpsc::UnboundedSender<wire::Request>,
+) {
+    match response {
+        wire::Response::Budget {
+            grant_id, bytes, ..
+        } => {
+            let grant = (bytes > 0 && !grant_id.is_empty()).then(|| Grant {
+                id: grant_id,
+                remaining: bytes,
+                origin: 0,
+                public: 0,
+                reports: reports.clone(),
+            });
+            if let Some(Reply::Budget(tx)) = reply {
+                let _ = tx.send(grant);
+            }
+        }
+        other => {
+            if let Some(Reply::Access(tx)) = reply {
+                let _ = tx.send(other);
+            }
+        }
+    }
+}
+async fn acquire(
+    sender: mpsc::Sender<Access>,
+    service_id: String,
+    service_revision: i64,
+    quota_revision: i64,
+    month: i64,
+    bytes: u32,
+) -> Result<Grant> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let (reply, receive) = tokio::sync::oneshot::channel();
-            let sender = runtime
-                .access
-                .lock()
-                .await
-                .clone()
-                .context("节点额度控制通道不可用")?;
             sender
                 .send(Access {
                     request: wire::Request::Budget {
                         request_id: 0,
-                        service_id: service.id.clone(),
-                        service_revision: service.revision,
-                        quota_revision: q.revision,
-                        month: q.period_start,
-                        bytes: 256 * 1024,
+                        service_id: service_id.clone(),
+                        service_revision,
+                        quota_revision,
+                        month,
+                        bytes,
                     },
-                    reply,
+                    reply: Reply::Budget(reply),
                 })
                 .await?;
-            let wire::Response::Budget {
-                grant_id, bytes, ..
-            } = receive.await?
-            else {
-                anyhow::bail!("节点预算响应无效");
-            };
-            if bytes > 0 {
-                return Ok(Grant {
-                    id: grant_id,
-                    remaining: bytes,
-                    origin: 0,
-                    public: 0,
-                    reports,
-                });
+            if let Some(grant) = receive.await? {
+                return Ok(grant);
             }
             // 另一个方向或连接可能正在归还预算。零可用不等于实际耗尽，不能提前断流。
             // 真正耗尽、策略变更和撤权由 copy 的快照监听取消；失联占用则限时失败。
@@ -74,48 +111,37 @@ async fn acquire(runtime: &Runtime, service: &wire::Service, q: &wire::NodeQuota
     .context("节点流量预算暂不可用，转发已停止")?
 }
 
-/// 每方向最多预留 256 KiB；空闲 250 ms 归还，流式下载和 WebSocket 不需要整包缓存。
 async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    mut read: R,
-    mut write: W,
+    read: R,
+    write: W,
     runtime: &Runtime,
     service: &wire::Service,
     q: &wire::NodeQuota,
     to_origin: bool,
 ) -> Result<()> {
-    let mut buffer = [0u8; 16384];
-    let mut grant: Option<Grant> = None;
-    loop {
-        let n = tokio::select! {
-            result=read.read(&mut buffer)=>result?,
-            _=tokio::time::sleep(Duration::from_millis(250)),if grant.is_some()=>{grant.take();continue;}
-        };
-        if n == 0 {
-            write.shutdown().await?;
-            return Ok(());
-        }
-        let mut offset = 0;
-        while offset < n {
-            if grant.as_ref().is_none_or(|g| g.remaining == 0) {
-                grant.take();
-                grant = Some(acquire(runtime, service, q).await?);
-            }
-            let credit = grant.as_mut().unwrap();
-            let count = (n - offset).min(credit.remaining as usize);
-            let written = write.write(&buffer[offset..offset + count]).await?;
-            anyhow::ensure!(written > 0, "节点计量转发写入中断");
-            credit.remaining -= written as u64;
-            if to_origin {
-                credit.origin += written as u64;
-            } else {
-                credit.public += written as u64;
-            }
-            offset += written;
-        }
-        if to_origin && service.compression_enabled {
-            write.flush().await?;
-        }
-    }
+    let sender = runtime
+        .access
+        .lock()
+        .await
+        .clone()
+        .context("节点额度控制通道不可用")?;
+    nexo_tunnel::transfer::metered(
+        read,
+        write,
+        to_origin,
+        to_origin && service.compression_enabled,
+        |bytes| {
+            acquire(
+                sender.clone(),
+                service.id.clone(),
+                service.revision,
+                q.revision,
+                q.period_start,
+                bytes,
+            )
+        },
+    )
+    .await
 }
 
 /// 服务、额度修订或月份变化立即取消旧流；预留占满只拒绝新的预算，不取消有效预算。
@@ -154,16 +180,19 @@ pub(super) async fn copy<B: AsyncRead + AsyncWrite + Unpin>(
         let mut public =
             nexo_tunnel::observation::Observed::new(public, observation.clone(), false);
         let mut origin = nexo_tunnel::observation::Observed::new(origin, observation.clone(), true);
+        let web = matches!(service.protocol.as_str(), "http" | "https");
         if let Some(q) = &quota {
             anyhow::ensure!(!q.exhausted, "节点本月流量额度已用尽");
             let (public_read, public_write) = tokio::io::split(&mut public);
             let (origin_read, origin_write) = tokio::io::split(&mut origin);
-            tokio::try_join!(
+            nexo_tunnel::transfer::duplex(
+                web,
                 pump(public_read, origin_write, &runtime, service, q, true),
-                pump(origin_read, public_write, &runtime, service, q, false)
-            )?;
+                pump(origin_read, public_write, &runtime, service, q, false),
+            )
+            .await?;
         } else {
-            tokio::io::copy_bidirectional(&mut public, &mut origin).await?;
+            nexo_tunnel::transfer::copy(&mut public, &mut origin, web).await?;
         }
         anyhow::Ok(())
     };
@@ -173,6 +202,34 @@ pub(super) async fn copy<B: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_and_queued_node_budget_replies_release_once() {
+        let (reports, mut usage) = mpsc::unbounded_channel();
+        let issue = |id: &str, reply| {
+            deliver(
+                reply,
+                wire::Response::Budget {
+                    request_id: 1,
+                    grant_id: id.into(),
+                    bytes: 1024,
+                },
+                &reports,
+            )
+        };
+        issue("missing", None);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        issue("cancelled", Some(Reply::Budget(tx)));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        issue("queued", Some(Reply::Budget(tx)));
+        drop(rx);
+        for id in ["missing", "cancelled", "queued"] {
+            assert!(
+                matches!(usage.try_recv(),Ok(wire::Request::Usage{grant_id,to_origin:0,to_public:0,finished:true}) if grant_id==id)
+            );
+        }
+        assert!(usage.try_recv().is_err());
+    }
     use std::{
         pin::Pin,
         task::{Context, Poll},
@@ -222,7 +279,6 @@ mod tests {
             connections: Default::default(),
             health: Default::default(),
             access: Default::default(),
-            usage: Default::default(),
             configured: AtomicBool::new(false),
             stop: CancellationToken::new(),
             caddy: Default::default(),

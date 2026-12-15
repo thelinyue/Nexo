@@ -21,6 +21,9 @@ const HEADER: usize = 4;
 struct Encode {
     compressor: Option<Compress>,
     scratch: Vec<u8>,
+    // 每条逻辑流、每个方向独立采样。连续低收益后跳过最多 16 块，再试压一块。
+    misses: u8,
+    skip: u8,
 }
 
 impl Encoder<Bytes> for Encode {
@@ -34,7 +37,9 @@ impl Encoder<Bytes> for Encode {
             return Err(invalid_block());
         }
         let mut body = plain.as_ref();
-        if plain.len() >= 64 {
+        if self.skip > 0 && plain.len() >= 1024 {
+            self.skip -= 1;
+        } else if plain.len() >= 64 {
             let compressor = self
                 .compressor
                 .get_or_insert_with(|| Compress::new(Compression::fast(), false));
@@ -46,6 +51,15 @@ impl Encoder<Bytes> for Encode {
                 == Status::StreamEnd
             {
                 body = &self.scratch[..compressor.total_out() as usize];
+            }
+            if body.len() * 100 <= plain.len() * 95 {
+                self.misses = 0;
+                self.skip = 0;
+            } else if plain.len() >= 1024 {
+                self.misses = (self.misses + 1).min(6);
+                if self.misses >= 3 {
+                    self.skip = 1 << (self.misses - 2);
+                }
             }
         }
         output.reserve(HEADER + body.len());
@@ -172,6 +186,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<S> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn skips_incompressible_blocks_then_recovers_without_changing_frames() {
+        let mut encoder = Encode::default();
+        let mut decoder = Decode::default();
+        let mut wire = BytesMut::new();
+        let mut seed = 98765u32;
+        let noise = Bytes::from(
+            (0..BLOCK)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u8
+                })
+                .collect::<Vec<_>>(),
+        );
+        for _ in 0..3 {
+            encoder.encode(noise.clone(), &mut wire).unwrap();
+            assert_eq!(decoder.decode(&mut wire).unwrap(), Some(noise.clone()));
+        }
+        let text = Bytes::from(vec![b'a'; BLOCK]);
+        for index in 0..3 {
+            encoder.encode(text.clone(), &mut wire).unwrap();
+            if index < 2 {
+                assert_eq!(wire.len(), BLOCK + HEADER);
+            } else {
+                assert!(wire.len() < BLOCK / 10);
+            }
+            assert_eq!(decoder.decode(&mut wire).unwrap(), Some(text.clone()));
+        }
+    }
 
     #[test]
     fn compresses_repeated_data_and_rejects_invalid_frames() {

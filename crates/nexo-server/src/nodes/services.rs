@@ -279,18 +279,38 @@ pub fn agent_nodes_from_db(db: &Connection, device: &str) -> Result<Vec<AgentNod
     }
     Ok(result)
 }
-pub fn statuses(db: &Connection, id: &str) -> rusqlite::Result<Value> {
-    let mut q=db.prepare("SELECT s.node_id,CASE WHEN ?3 THEN EXISTS(SELECT 1 FROM relay_healthy_service_nodes v WHERE v.service_id=s.service_id AND v.node_id=s.node_id)
+type NodeRows = std::collections::HashMap<String, (Vec<String>, Vec<Value>)>;
+pub fn batch(db: &Connection, tenant: &str, only: Option<&str>) -> rusqlite::Result<NodeRows> {
+    let sql=format!("SELECT s.node_id,CASE WHEN EXISTS(SELECT 1 FROM ({}) WHERE id=t.id) THEN EXISTS(SELECT 1 FROM relay_healthy_service_nodes v WHERE v.service_id=s.service_id AND v.node_id=s.node_id)
         ELSE COALESCE(h.healthy=1 AND h.revision=t.apply_revision AND h.checked_at>?2 AND n.approved=1 AND n.enabled=1 AND n.maintenance=0 AND n.removed_at IS NULL AND (n.id='local' OR n.last_seen>?2) AND EXISTS(SELECT 1 FROM authorized_service_nodes a WHERE a.service_id=s.service_id AND a.node_id=s.node_id),0) END,h.error,h.checked_at,n.name,
         CASE WHEN t.protocol IN ('http','https') AND (n.id='local' OR h.public_probe_supported=1) THEN t.protocol ELSE 'tcp' END,
-        p.probe_kind,p.revision=t.apply_revision AND (n.id='local' OR p.address=n.public_ipv4),p.healthy=1 AND p.checked_at>?2,p.checked_at,p.error
+        p.probe_kind,p.revision=t.apply_revision AND (n.id='local' OR p.address=n.public_ipv4),p.healthy=1 AND p.checked_at>?2,p.checked_at,p.error,t.id
         FROM service_nodes s JOIN tunnels t ON t.id=s.service_id JOIN relay_nodes n ON n.id=s.node_id
         LEFT JOIN relay_service_health h ON h.node_id=s.node_id AND h.service_id=s.service_id
-        LEFT JOIN relay_public_health p ON p.node_id=s.node_id AND p.service_id=s.service_id WHERE s.service_id=?1 ORDER BY s.node_id")?;
-    let rows=q.query_map(params![id,unix_now()-45,super::dns::managed(db,id)?],|r| {
-        let kind:String=r.get(5)?;
-        let current=r.get::<_,Option<String>>(6)?.as_deref()==Some(kind.as_str()) && r.get::<_,Option<bool>>(7)?.unwrap_or(false);
-        Ok(json!({"node_id":r.get::<_,String>(0)?,"node_name":r.get::<_,String>(4)?,"healthy":r.get::<_,bool>(1)?,"error":r.get::<_,Option<String>>(2)?,"checked_at":r.get::<_,Option<i64>>(3)?,"public_probe":{"kind":kind,"healthy":current && r.get::<_,Option<bool>>(8)?.unwrap_or(false),"checked_at":if current { r.get::<_,Option<i64>>(9)? } else { None },"error":if current { r.get::<_,Option<String>>(10)? } else { None }}}))
-    })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!(rows))
+        LEFT JOIN relay_public_health p ON p.node_id=s.node_id AND p.service_id=s.service_id WHERE t.tenant_id=?1 AND t.deleted_at IS NULL AND (?3 IS NULL OR t.id=?3) ORDER BY t.id,s.node_id",super::dns::MANAGED_SERVICES);
+    let mut q = db.prepare(&sql)?;
+    let mut result = NodeRows::new();
+    let mut rows = q.query(params![tenant, unix_now() - 45, only])?;
+    while let Some(r) = rows.next()? {
+        let (ids, statuses) = result.entry(r.get(11)?).or_default();
+        ids.push(r.get(0)?);
+        let kind: String = r.get(5)?;
+        let current = r.get::<_, Option<String>>(6)?.as_deref() == Some(kind.as_str())
+            && r.get::<_, Option<bool>>(7)?.unwrap_or(false);
+        statuses.push(json!({"node_id":r.get::<_,String>(0)?,"node_name":r.get::<_,String>(4)?,"healthy":r.get::<_,bool>(1)?,"error":r.get::<_,Option<String>>(2)?,"checked_at":r.get::<_,Option<i64>>(3)?,"public_probe":{"kind":kind,"healthy":current && r.get::<_,Option<bool>>(8)?.unwrap_or(false),"checked_at":if current { r.get::<_,Option<i64>>(9)? } else { None },"error":if current { r.get::<_,Option<String>>(10)? } else { None }}}));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+pub fn statuses(db: &Connection, id: &str) -> rusqlite::Result<Value> {
+    let tenant: String = db.query_row("SELECT tenant_id FROM tunnels WHERE id=?1", [id], |r| {
+        r.get(0)
+    })?;
+    Ok(Value::Array(
+        batch(db, &tenant, Some(id))?
+            .remove(id)
+            .unwrap_or_default()
+            .1,
+    ))
 }

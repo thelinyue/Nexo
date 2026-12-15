@@ -59,7 +59,7 @@ test("列表区分已记录入口、切换目标、部分失败及 DNS 分流", 
   const row = (name: string) => page.locator(".service-row").filter({ has: page.getByRole("link", { name, exact: true }) });
   await expect(row("Emby").locator(".service-entry-names")).toHaveText("香港 VPS");
   await expect(row("Emby").locator(".service-modes")).toContainText("内网穿透");
-  await expect(row("Emby").locator(".service-modes")).toContainText("回源延迟优先");
+  await expect(row("Emby").locator(".service-modes")).toContainText("智能优选");
   await expect(row("切换中").locator(".service-entry-names")).toHaveText("香港 VPS");
   await expect(row("切换中").locator(".service-entry-hint")).toContainText("待同步");
   await expect(row("切换中").locator(".service-entry-target")).toHaveText("目标：日本 VPS");

@@ -79,6 +79,18 @@ export function useWorkspaceNavigation(standalone: boolean) {
     if (!existing) pages = [...pages, { route: next, back }];
     // 会话页复用数据和滚动位置，但每次打开都返回本次来源，而非第一次打开时的页面。
     else if (next === "#/settings/sessions" && next !== current.route) pages = pages.map(page => page.route === next ? { ...page, back: current.route } : page);
+    // 仅淘汰最久未访问的资源详情；列表、搜索和设置草稿随空间常驻。
+    // 导航守卫已在切页前处理表单，当前页以及尚有弹窗的页面不参与淘汰。
+    const details = pages.filter(page => /^#\/(services|agents|nodes|domains)\//.test(page.route));
+    if (existing && details.includes(existing)) pages = [...pages.filter(page => page !== existing), existing];
+    let excess = details.length - 6;
+    for (const page of details) {
+      if (excess <= 0) break;
+      if (page.route === next || document.getElementById(`page-${encodeURIComponent(page.route)}`)?.querySelector("dialog[open]")) continue;
+      pages = pages.filter(candidate => candidate !== page);
+      positions.current.delete(page.route);
+      excess--;
+    }
     remove.forEach(route => positions.current.delete(route));
     commit({ route: next, pages });
   }, [commit]);

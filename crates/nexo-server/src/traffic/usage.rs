@@ -96,11 +96,7 @@ fn usage(state: &AppState, scope: Scope, now: i64) -> Result<Json<Usage>, ApiErr
         let (day, bytes) = row.map_err(db_error)?;
         daily.entry(day).or_default().add(bytes);
     }
-    for ((tenant, day), bytes) in &snapshot.usage_pending {
-        if tenants.contains(tenant) && *day >= earliest && *day <= boundaries[0] {
-            daily.entry(*day).or_default().add(*bytes);
-        }
-    }
+    drop(query);
     let mut coverage: BTreeMap<i64, f64> = db
         .prepare("SELECT day,seconds FROM traffic_daily_coverage WHERE day>=?1 AND day<=?2")
         .map_err(db_error)?
@@ -110,12 +106,18 @@ fn usage(state: &AppState, scope: Scope, now: i64) -> Result<Json<Usage>, ApiErr
         .map_err(db_error)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db_error)?;
-    for (minute, seconds) in &snapshot.coverage {
-        *coverage.entry(day_start(*minute)).or_default() += seconds;
-    }
     let resets: Vec<i64> = db.prepare("SELECT reset_at FROM traffic_usage_resets WHERE (?1 IS NULL OR tenant_id=?1) AND tenant_id IN (SELECT tenant_id FROM users)").map_err(db_error)?
         .query_map([&scope.tenant], |r| r.get(0)).map_err(db_error)?
         .collect::<rusqlite::Result<_>>().map_err(db_error)?;
+    drop(db);
+    for ((tenant, day), bytes) in &snapshot.usage_pending {
+        if tenants.contains(tenant) && *day >= earliest && *day <= boundaries[0] {
+            daily.entry(*day).or_default().add(*bytes);
+        }
+    }
+    for (minute, seconds) in &snapshot.coverage {
+        *coverage.entry(day_start(*minute)).or_default() += seconds;
+    }
     let period = |start| {
         let mut total = Bytes::default();
         for (_, bytes) in daily.range(start..) {

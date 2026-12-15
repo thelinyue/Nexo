@@ -2,6 +2,12 @@
 
 本项目使用 [Semantic Versioning](https://semver.org/) 记录公开版本。
 
+## [0.2.30]
+
+- 新增多路 TCP 与可靠 QUIC 混合选路、设备传输设置和运行状态，优化媒体拖动、回源和流量统计。
+- 更新管理界面，新增节点智能优选和可选 IPv6 故障回退。
+- 发布 Server、Agent 和独立节点。详见 [v0.2.30 发布说明](docs/releases/v0.2.30.md)。
+
 ## [0.2.29]
 
 - 修复 Hermes 等应用在公网慢链路上通过 HTTP/3 加载大型脚本时触发写超时的问题。穿透入口可压缩源站允许公开缓存的 JavaScript 与 CSS。

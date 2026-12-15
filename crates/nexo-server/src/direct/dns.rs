@@ -174,6 +174,17 @@ pub async fn withdraw(
     kind: &str,
 ) -> Result<()> {
     let _guard = state.tunnel_runtime.direct.dns_lock.lock().await;
+    withdraw_locked(state, zone, id, host, kind).await
+}
+
+/// 调用方持有 DNS 写锁，保证自动回退的最终权限检查和写入不被设置更新穿插。
+async fn withdraw_locked(
+    state: &AppState,
+    zone: &Zone,
+    id: &str,
+    host: &str,
+    kind: &str,
+) -> Result<()> {
     let row: Option<(Option<String>,Option<String>,String)> = state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?.query_row("SELECT original,written,intended FROM direct_dns_records WHERE service_id=?1 AND hostname=?2 AND kind=?3",params![id,host,kind],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let Some((original, written, intended)) = row else {
         return Ok(());
@@ -233,6 +244,7 @@ pub async fn withdraw(
 
 pub async fn run(state: AppState) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = state.tunnel_runtime.stop.cancelled()=>break,
@@ -242,6 +254,102 @@ pub async fn run(state: AppState) {
         }
     }
 }
+
+/// 探测结果绑定设备、服务修订和实际地址。网络等待期间更换的目标不能继承旧探测结果。
+fn current(db: &Connection, device: &str, svc: &Service) -> Result<bool> {
+    let id = &svc.tunnel.tunnel_id;
+    let rev = svc.tunnel.revision;
+    Ok(lookup(db,device,id,rev).is_ok_and(|s|s==*svc) && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM direct_services s JOIN direct_certificates c ON c.service_id=s.service_id
+         WHERE s.service_id=?1 AND s.revision=?2 AND s.ready=1 AND s.reported_at>?3 AND c.expires_at>?4 AND c.device_id=?5 AND c.hostname=?6)",
+        params![id,rev,unix_now()-45,unix_now(),device,svc.hostname],|r|r.get(0))?)
+}
+
+/// 负数为连续失败，正数为连续成功。连续三次失败后进入回退候选；两次成功解除。
+/// 只在本轮也能确认 IPv4 入口健康、额度可用时才执行撤回。
+pub(super) fn record_probe(
+    db: &Connection,
+    device: &str,
+    svc: &Service,
+    error: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    if !current(db, device, svc)? {
+        return Ok(());
+    }
+    let id = &svc.tunnel.tunnel_id;
+    let (last,streak,held):(i64,i64,bool)=db.query_row("SELECT COALESCE(probed_at,0),probe_streak,probe_fallback FROM direct_services WHERE service_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    if now - last < 30 {
+        return Ok(());
+    }
+    let streak = if now - last > 90 { 0 } else { streak };
+    let streak = if error.is_some() {
+        streak.clamp(-2, 0) - 1
+    } else {
+        streak.clamp(0, 1) + 1
+    };
+    let held = streak <= -3 || (held && streak < 2 && now - last <= 90);
+    db.execute("UPDATE direct_services SET probe_status=?1,probe_error=?2,probed_at=?3,probe_streak=?4,probe_fallback=?5 WHERE service_id=?6",
+        params![if error.is_none(){"verified"}else{"unverified"},error,now,streak,held,id])?;
+    Ok(())
+}
+
+pub(super) async fn fallback_ready(state: &AppState, svc: &Service, ipv4: &str) -> Result<bool> {
+    if !crate::server_settings::direct_probe(state).failover {
+        return Ok(false);
+    }
+    let id = &svc.tunnel.tunnel_id;
+    let (tenant, due): (String, bool) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
+        db.query_row("SELECT t.tenant_id,s.probe_fallback AND COALESCE(s.probed_at,0)>?2 FROM tunnels t JOIN direct_services s ON s.service_id=t.id WHERE t.id=?1",params![id,unix_now()-90],|r|Ok((r.get(0)?,r.get(1)?)))?
+    };
+    if !due {
+        return Ok(false);
+    }
+    // 集合管理模式已经逐入口探测；单 A 模式额外以指定 IP、SNI 和服务版本核对本机入口。
+    if !ipv4.is_empty() {
+        let target = crate::nodes::health::Target {
+            node: "local".into(),
+            address: ipv4.into(),
+            kind: "https".into(),
+        };
+        if crate::nodes::health::probe(&target, &svc.hostname, svc.port, id, svc.tunnel.revision)
+            .await
+            .is_err()
+        {
+            return Ok(false);
+        }
+    }
+    if state
+        .tunnel_runtime
+        .quotas
+        .get(state, &tenant)?
+        .connection()
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
+    if ipv4.is_empty() {
+        return Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM relay_healthy_service_nodes h
+            JOIN relay_public_health p ON p.service_id=h.service_id AND p.node_id=h.node_id
+            JOIN relay_dns_records r ON r.service_id=h.service_id AND r.address=p.address
+            WHERE h.service_id=?1 AND h.revision=?2 AND r.hostname=?3 AND r.written IS NOT NULL AND p.failures=0 AND p.probe_kind='https')",
+            params![id,svc.tunnel.revision,svc.hostname],|r|r.get(0))?);
+    }
+    Ok(!crate::nodes::quota::policy(&db,"local")?.is_some_and(|q|q.exhausted) && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM authorized_service_nodes a JOIN relay_service_health h USING(service_id,node_id)
+         JOIN relay_nodes n ON n.id=h.node_id WHERE a.service_id=?1 AND a.node_id='local' AND h.healthy=1 AND h.revision=?2
+         AND h.checked_at>?3 AND n.enabled=1 AND n.approved=1 AND n.maintenance=0 AND n.removed_at IS NULL)",
+        params![id,svc.tunnel.revision,unix_now()-45],|r|r.get(0))?)
+}
+
 pub async fn reconcile(state: &AppState) -> Result<()> {
     let rows = {
         let db = state
@@ -265,11 +373,44 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
         let Ok(service) = service(state, &device, &id, revision) else {
             continue;
         };
-        let ready: bool = state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?.query_row("SELECT EXISTS(SELECT 1 FROM direct_services s JOIN direct_certificates c ON c.service_id=s.service_id WHERE s.service_id=?1 AND s.revision=?2 AND s.ready=1 AND s.reported_at>?3 AND c.expires_at>?4 AND c.device_id=?5 AND c.hostname=?6)",params![id,revision,unix_now()-45,unix_now(),device,service.hostname],|r|r.get(0))?;
-        if !ready {
+        let valid = || {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
+            current(&db, &device, &service)
+        };
+        if !valid()? {
             continue;
         }
         active.insert((id.clone(), service.hostname.clone()));
+        let policy = crate::server_settings::direct_probe(state);
+        if policy.enabled {
+            let due = state
+                .db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?
+                .query_row(
+                    "SELECT COALESCE(probed_at,0)<=?2 FROM direct_services WHERE service_id=?1",
+                    params![id, unix_now() - 30],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            if due {
+                let error = probe(&service).await.err().map(|e| e.to_string());
+                let _guard = state.tunnel_runtime.direct.dns_lock.lock().await;
+                if policy != crate::server_settings::direct_probe(state) {
+                    continue;
+                }
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
+                record_probe(&db, &device, &service, error.as_deref(), unix_now())?;
+                if !current(&db, &device, &service)? {
+                    continue;
+                }
+            }
+        }
         let result = async {
             let domain = domain_id(state, &id)?;
             let managed = {
@@ -290,7 +431,17 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
             let zone = zone(state, &domain).await?;
             ensure(state, &zone, &id, &domain, &service.hostname, "A", &ipv4).await?;
             // 网络请求期间配置可能已被撤销；在写 AAAA 前再次核验当前版本。
-            super::service(state, &device, &id, revision)?;
+            let fallback = fallback_ready(state, &service, &ipv4).await?;
+            anyhow::ensure!(valid()?, "直连配置或地址已变更");
+            if fallback {
+                let _guard=state.tunnel_runtime.direct.dns_lock.lock().await;
+                let confirmed=state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?
+                    .query_row("SELECT EXISTS(SELECT 1 FROM direct_services WHERE service_id=?1 AND probe_fallback=1 AND probed_at>?2)",params![id,unix_now()-90],|r|r.get::<_,bool>(0))?;
+                if confirmed && crate::server_settings::direct_probe(state).failover && valid()? {
+                    withdraw_locked(state, &zone, &id, &service.hostname, "AAAA").await?;
+                    return anyhow::Ok(None);
+                }
+            }
             ensure(
                 state,
                 &zone,
@@ -301,26 +452,23 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
                 &service.ipv6,
             )
             .await?;
-            anyhow::Ok(())
+            if !valid()? {
+                withdraw(state, &zone, &id, &service.hostname, "AAAA").await?;
+                anyhow::bail!("直连配置或地址已变更");
+            }
+            anyhow::Ok(Some(&service.ipv6))
         }
         .await;
-        let error = result.err().map(|e| e.to_string());
-        state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?.execute("UPDATE direct_services SET dns_error=?1,published_address=CASE WHEN ?1 IS NULL THEN ?2 ELSE published_address END WHERE service_id=?3",params![error,service.ipv6,id])?;
-        if state.config.direct.probe_enabled {
-            let due = state
-                .db
-                .lock()
-                .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?
-                .query_row(
-                    "SELECT COALESCE(probed_at,0)<?2 FROM direct_services WHERE service_id=?1",
-                    params![id, unix_now() - 30],
-                    |r| r.get::<_, bool>(0),
-                )?;
-            if due {
-                let result = probe(&service).await;
-                let error = result.err().map(|e| e.to_string());
-                state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?.execute("UPDATE direct_services SET probe_status=?1,probe_error=?2,probed_at=?3 WHERE service_id=?4",params![if error.is_none(){"verified"}else{"unverified"},error,unix_now(),id])?;
-            }
+        let (error, published) = match result {
+            Ok(address) => (None, address),
+            Err(e) => (Some(e.to_string()), None),
+        };
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
+        if current(&db, &device, &service)? {
+            db.execute("UPDATE direct_services SET dns_error=?1,published_address=CASE WHEN ?1 IS NULL THEN ?2 ELSE published_address END,fallback_active=CASE WHEN ?1 IS NULL THEN ?2 IS NULL ELSE fallback_active END WHERE service_id=?3",params![error,published,id])?;
         }
     }
     let journals = {
@@ -355,7 +503,7 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
         if let Some(error) = &error {
             tracing::warn!(service_id=%id,"直连 AAAA 清理未完成，将重试：{error}");
         }
-        state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?.execute("UPDATE direct_services SET dns_error=?1,published_address=CASE WHEN ?1 IS NULL THEN NULL ELSE published_address END WHERE service_id=?2",params![error,id])?;
+        state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?.execute("UPDATE direct_services SET dns_error=?1,published_address=CASE WHEN ?1 IS NULL THEN NULL ELSE published_address END,fallback_active=0 WHERE service_id=?2",params![error,id])?;
     }
     // 签发失败、超时或重启留下的 TXT 与活动任务分开清理，不能删除其他 ACME 客户端的值。
     let leftovers = {
@@ -393,7 +541,7 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// 固定目标 IPv6，保留域名/SNI 和证书校验；失败仅用于诊断，不改变 DNS。
+/// 固定目标 IPv6，保留域名/SNI 和证书校验；探测本身不更改 DNS。
 async fn probe(service: &Service) -> Result<()> {
     let operation = async {
         let client = nexo_core::http_client_builder()

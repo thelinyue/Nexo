@@ -7,6 +7,7 @@
 use nexo_core::EnrollmentStatus;
 use serde::{Deserialize, Serialize};
 pub mod nodes;
+pub mod transport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHello {
@@ -67,6 +68,9 @@ pub struct TunnelDataEndpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentControlMessage {
+    TransportReport {
+        report: transport::Report,
+    },
     NodeLatency {
         node_id: String,
         rtt_ms: u32,
@@ -113,12 +117,17 @@ pub enum AgentControlMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerControlMessage {
+    TransportSettings {
+        mode: Option<transport::Mode>,
+    },
     NodeBudget {
         request_id: u64,
         grant_id: String,
         bytes: u64,
     },
     HelloAccepted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_transport: Option<transport::Mode>,
         #[serde(default)]
         nodes: Vec<nodes::AgentNode>,
         #[serde(default)]

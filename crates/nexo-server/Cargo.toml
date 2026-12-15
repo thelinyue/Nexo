@@ -26,7 +26,7 @@ nexo-core = { path = "../nexo-core" }
 nexo-node = { path = "../nexo-node" }
 nexo-protocol = { path = "../nexo-protocol" }
 nexo-tunnel = { path = "../nexo-tunnel" }
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

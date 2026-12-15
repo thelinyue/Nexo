@@ -181,8 +181,10 @@ pub fn check_snapshot(
     }
     // Agent 接收完整快照；证书累积超过控制帧上限会令该设备的全部服务失联。
     let message = nexo_protocol::ServerControlMessage::HelloAccepted {
+        stream_transport: Some(nexo_protocol::transport::Mode::Quic),
         nodes: nodes::services::agent_nodes_from_db(db, device).map_err(db_error)?,
         capabilities: vec![
+            nexo_protocol::transport::CAPABILITY.into(),
             nexo_protocol::direct::CAPABILITY.into(),
             nexo_protocol::nodes::CAPABILITY.into(),
         ],

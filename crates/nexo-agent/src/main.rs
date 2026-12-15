@@ -18,11 +18,13 @@ use tokio_rustls::TlsConnector;
 use tokio_util::codec::{FramedRead, LinesCodec};
 mod certificate;
 mod direct;
+mod network;
 mod node_budget;
 mod nodes;
 #[cfg(test)]
 mod origin_tests;
 mod origin_tls;
+mod reliable;
 mod udp;
 
 #[derive(Parser)]
@@ -89,6 +91,7 @@ struct Config {
     control_endpoint: String,
     tunnel_endpoint: String,
     udp_endpoint: String,
+    stream_transport: nexo_protocol::transport::Mode,
     caddy_binary: PathBuf,
     #[serde(skip)]
     recover_identity: bool,
@@ -104,6 +107,7 @@ impl Default for Config {
             control_endpoint: String::new(),
             tunnel_endpoint: String::new(),
             udp_endpoint: String::new(),
+            stream_transport: Default::default(),
             caddy_binary: PathBuf::from("caddy"),
             recover_identity: false,
             agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -520,7 +524,7 @@ async fn run_control(
     diagnostics.send(
         &mut write,
         &AgentControlMessage::Hello {
-            capabilities: vec![nexo_protocol::direct::CAPABILITY.into(),nexo_protocol::nodes::CAPABILITY.into()],
+            capabilities: vec![nexo_protocol::direct::CAPABILITY.into(),nexo_protocol::nodes::CAPABILITY.into(),nexo_protocol::transport::CAPABILITY.into()],
             device_id: device.clone(),
             agent_version: config.agent_version.clone(),
         },
@@ -541,6 +545,11 @@ async fn run_control(
         tunnels: Vec::new(),
     });
     let mut data_tasks = JoinSet::new();
+    let (mode,mode_rx)=watch::channel(config.stream_transport);
+    let network=network::Network::new(mode_rx);
+    let mut report_enabled=false;
+    let mut report_tick=tokio::time::interval(Duration::from_secs(5));
+    report_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (budget_requests,mut budget_queue)=tokio::sync::mpsc::channel::<node_budget::Request>(64);
     let (budget_reports,mut usage_queue)=tokio::sync::mpsc::unbounded_channel();
     let budgets=node_budget::Client{requests:budget_requests,reports:budget_reports};
@@ -559,7 +568,7 @@ async fn run_control(
             Some(report)=usage_queue.recv()=>{tokio::time::timeout_at(deadline.deadline(), diagnostics.send(&mut write,&report)).await.context("管理控制通道发送超时，停止转发")??;},
             Some(request)=budget_queue.recv()=>{
                 for _ in 0..64 { let Ok(report)=usage_queue.try_recv() else {break;}; tokio::time::timeout_at(deadline.deadline(), diagnostics.send(&mut write,&report)).await.context("管理控制通道发送超时，停止转发")??; }
-                budget_pending.retain(|_,reply:&mut tokio::sync::oneshot::Sender<(String,u64)>|!reply.is_closed());
+                budget_pending.retain(|_,reply:&mut node_budget::Reply|!reply.is_closed());
                 if request.reply.is_closed()||budget_pending.len()>=256{continue;}
                 budget_sequence=budget_sequence.wrapping_add(1);
                 tokio::time::timeout_at(deadline.deadline(), diagnostics.send(&mut write,&AgentControlMessage::NodeBudget{request_id:budget_sequence,node_id:request.node,service_id:request.service,revision:request.revision,bytes:request.bytes})).await.context("管理控制通道发送超时，停止转发")??;
@@ -568,6 +577,10 @@ async fn run_control(
             _ = &mut deadline => anyhow::bail!("服务端控制响应超时（45 秒）"),
             _ = target_checks.tick(), if accepted && !desired.borrow().nodes.is_empty() && probes.is_empty() => {
                 probes.spawn(probe_origin_snapshot(desired.borrow().tunnels.clone()));
+            },
+            _=report_tick.tick(),if report_enabled=>{
+                let report=network.report(config.stream_transport);
+                tokio::time::timeout_at(deadline.deadline(),diagnostics.send(&mut write,&AgentControlMessage::TransportReport{report})).await??;
             },
             _ = heartbeat.tick(), if accepted => {
                 last_heartbeat=Some(tokio::time::Instant::now());
@@ -600,20 +613,38 @@ async fn run_control(
                 let line = incoming.context("服务端控制通道已关闭")??;
                 diagnostics.received();
                 deadline.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(45));
-                match serde_json::from_str::<ServerControlMessage>(&line)? {
+                let message=serde_json::from_str::<ServerControlMessage>(&line)?;
+                if let ServerControlMessage::HelloAccepted{capabilities,stream_transport,..}=&message {
+                    report_enabled=capabilities.iter().any(|v|v==nexo_protocol::transport::CAPABILITY);
+                    if report_enabled {mode.send_replace(stream_transport.unwrap_or(config.stream_transport));}
+                }
+                match message {
+                    ServerControlMessage::TransportSettings{mode:requested}=>{
+                        anyhow::ensure!(report_enabled,"传输策略未协商");
+                        mode.send_if_modified(|old|{let next=requested.unwrap_or(config.stream_transport);let changed=*old!=next;*old=next;changed});
+                        report_tick.reset_after(Duration::from_millis(300));
+                    },
                     ServerControlMessage::HelloAccepted { nodes,tunnels,tunnel_endpoint,udp_endpoint,capabilities,.. } | ServerControlMessage::HeartbeatAck { nodes,tunnels,tunnel_endpoint,udp_endpoint,capabilities,.. } => {
                         let periodic_check = !accepted || last_heartbeat.is_some();
                         if let Some(started)=last_heartbeat.take(){let _=budgets.reports.send(AgentControlMessage::NodeLatency{node_id:"local".into(),rtt_ms:started.elapsed().as_millis().clamp(1,30000) as u32});}
                         let checks = origin_checks(&desired.borrow().tunnels, &tunnels, periodic_check);
                         let next = Desired { nodes,udp_endpoint: udp_endpoint.map(|mut endpoint| { if endpoint.address.is_empty() { endpoint.address = if config.udp_endpoint.is_empty() { fallback.address.clone() } else { config.udp_endpoint.clone() }; } endpoint }), endpoint: tunnel_endpoint.unwrap_or_else(||fallback.clone()),tunnels:tunnels.clone() };
                         if *desired.borrow() != next { desired.send_replace(next); }
-                        if !accepted { accepted=true; data_tasks.spawn(run_data(connector_updates.clone(),receiver.clone(),None)); data_tasks.spawn(nodes::run(connector_updates.clone(),receiver.clone(),budgets.clone())); data_tasks.spawn(udp::run(connector_updates.clone(),receiver.clone())); if capabilities.iter().any(|c|c==nexo_protocol::direct::CAPABILITY) { data_tasks.spawn(direct::run(config.caddy_binary.clone(),identity_path.parent().context("身份目录无效")?.join("direct"),connector_updates.clone(),receiver.clone())); } }
+                        if !accepted {
+                            accepted=true;
+                            data_tasks.spawn(run_data(connector_updates.clone(),receiver.clone(),None,network.clone()));
+                            data_tasks.spawn(nodes::run(connector_updates.clone(),receiver.clone(),budgets.clone(),network.clone()));
+                            data_tasks.spawn(udp::run(connector_updates.clone(),receiver.clone()));
+                            if capabilities.iter().any(|c|c==nexo_protocol::direct::CAPABILITY) { data_tasks.spawn(direct::run(config.caddy_binary.clone(),identity_path.parent().context("身份目录无效")?.join("direct"),connector_updates.clone(),receiver.clone())); }
+                        }
                         if !checks.is_empty() {
                             if periodic_check { probes.abort_all(); }
                             probes.spawn(probe_origin_snapshot(checks));
                         }
                     },
-                    ServerControlMessage::NodeBudget{request_id,grant_id,bytes}=>{if let Some(reply)=budget_pending.remove(&request_id){let _=reply.send((grant_id,bytes));}},
+                    ServerControlMessage::NodeBudget{request_id,grant_id,bytes}=>{
+                        budgets.deliver(budget_pending.remove(&request_id),grant_id,bytes);
+                    },
                     ServerControlMessage::TunnelApplyAccepted { .. } => {},
                     ServerControlMessage::CertificateRenewed { certificate_pem } => {
                         renewal_deadline = None;
@@ -649,7 +680,11 @@ async fn connect_data_tls(
     endpoint: &TunnelDataEndpoint,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let mut config = (**connector.config()).clone();
-    config.alpn_protocols = vec![nexo_tunnel::compression::ALPN.to_vec()];
+    config.alpn_protocols = vec![
+        nexo_tunnel::reliable::POOL_ALPN.to_vec(),
+        nexo_tunnel::lanes::ALPN.to_vec(),
+        nexo_tunnel::compression::ALPN.to_vec(),
+    ];
     let result = connect_tls(&TlsConnector::from(Arc::new(config)), endpoint).await;
     if let Err(error) = &result {
         // 旧内置节点的数据监听只声明直连 ALPN。仅在协议未协商时重试，仍校验 mTLS。
@@ -677,36 +712,146 @@ async fn connect_data_tls(
 /// Yamux 重连独立于心跳；每个逻辑流依照当前完整快照核对 ID 和版本，不接受服务端任意目标地址。
 async fn run_data(
     connectors: watch::Receiver<TlsConnector>,
+    desired: watch::Receiver<Desired>,
+    budget: Option<(node_budget::Client, String)>,
+    network: network::Network,
+) {
+    // 其他通道只在主连接明确协商成功后启动。任务由本设备/节点的 JoinSet 持有，
+    // 控制会话结束时一起退出；单条数据连接重建不影响其他连接的业务流。
+    let mut group = [0; 16];
+    if rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut group)
+        .is_err()
+    {
+        tracing::error!("无法生成隧道连接组标识");
+        return;
+    }
+    let (enabled, capability) = watch::channel(false);
+    let (quic, ready) = watch::channel(false);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut workers = JoinSet::new();
+    let path = network.register(
+        budget
+            .as_ref()
+            .map_or_else(|| "local".into(), |b| b.1.clone()),
+    );
+    workers.spawn(reliable::run(
+        connectors.clone(),
+        desired.clone(),
+        budget.clone(),
+        group,
+        path.clone(),
+        ready,
+        count.clone(),
+    ));
+    for id in 0..nexo_tunnel::lanes::MAX {
+        let lane = Lane {
+            path: path.clone(),
+            id,
+            group,
+            count: count.clone(),
+            enabled: enabled.clone(),
+            capability: capability.clone(),
+            quic: quic.clone(),
+        };
+        workers.spawn(run_lane(
+            connectors.clone(),
+            desired.clone(),
+            budget.clone(),
+            lane,
+        ));
+    }
+    if let Some(Err(error)) = workers.join_next().await {
+        tracing::warn!("隧道数据任务异常：{error}");
+    }
+}
+
+struct Lane {
+    path: Arc<network::Path>,
+    id: usize,
+    group: nexo_tunnel::lanes::Group,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    enabled: watch::Sender<bool>,
+    capability: watch::Receiver<bool>,
+    quic: watch::Sender<bool>,
+}
+
+struct ActiveStream(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+async fn run_lane(
+    connectors: watch::Receiver<TlsConnector>,
     mut desired: watch::Receiver<Desired>,
     budget: Option<(node_budget::Client, String)>,
+    mut lane: Lane,
 ) {
+    use tokio::io::AsyncWriteExt;
     let mut delay = 1;
     loop {
+        // 按实际并发扩容；入口掌握所有在排队的业务，只有入口可以主动回收闲置通道。
+        if lane.id > 0 {
+            while !*lane.capability.borrow_and_update()
+                || lane.count.load(std::sync::atomic::Ordering::Relaxed) < [0, 1, 3, 4][lane.id]
+            {
+                tokio::select! {
+                    _=tokio::time::sleep(Duration::from_millis(200))=>{},
+                    changed=desired.changed()=>if changed.is_err(){return;},
+                    _=lane.capability.changed()=>{},
+                }
+            }
+        }
         let endpoint = desired.borrow_and_update().endpoint.clone();
         let connector = connectors.borrow().clone();
         // 每次数据重连都重新设置；失败进入现有重试流程，不影响控制连接。
-        let connected = connect_data_tls(&connector, &endpoint)
-            .await
-            .and_then(|stream| {
-                stream
-                    .get_ref()
-                    .0
-                    .set_nodelay(true)
-                    .context("设置隧道数据连接 TCP_NODELAY 失败")?;
-                Ok(stream)
-            });
+        let connected: Result<_> = async {
+            let mut stream = if lane.id == 0 {
+                connect_data_tls(&connector, &endpoint).await?
+            } else {
+                // 附加通道禁止降级：旧入口会把普通连接当作替换主会话。
+                let mut config = (**connector.config()).clone();
+                config.alpn_protocols = vec![nexo_tunnel::lanes::ALPN.to_vec()];
+                connect_tls(&TlsConnector::from(Arc::new(config)), &endpoint).await?
+            };
+            stream
+                .get_ref()
+                .0
+                .set_nodelay(true)
+                .context("设置隧道数据连接 TCP_NODELAY 失败")?;
+            let pooled = nexo_tunnel::reliable::pooled(stream.get_ref().1.alpn_protocol());
+            anyhow::ensure!(pooled || lane.id == 0, "入口不支持并行隧道");
+            if pooled {
+                let mut hello = [0; 17];
+                hello[..16].copy_from_slice(&lane.group);
+                hello[16] = lane.id as u8;
+                tokio::time::timeout(Duration::from_secs(5), stream.write_all(&hello)).await??;
+            }
+            if lane.id == 0 {
+                lane.enabled.send_replace(pooled);
+                lane.quic.send_replace(
+                    stream.get_ref().1.alpn_protocol() == Some(nexo_tunnel::reliable::POOL_ALPN),
+                );
+            }
+            Ok((stream, pooled))
+        }
+        .await;
         match connected {
-            Ok(stream) => {
+            Ok((stream, pooled)) => {
+                let _lane_guard = lane.path.lane();
                 delay = 1;
-                let compression_supported =
-                    stream.get_ref().1.alpn_protocol() == Some(nexo_tunnel::compression::ALPN);
-                tracing::info!("隧道数据通道已连接");
+                let compression_supported = pooled
+                    || stream.get_ref().1.alpn_protocol() == Some(nexo_tunnel::compression::ALPN);
+                tracing::info!(lane = lane.id, pooled, "隧道数据通道已连接");
                 let mut connection = nexo_tunnel::yamux_connection(stream, yamux::Mode::Client);
                 let mut tasks = JoinSet::new();
                 let mut probe = tokio::time::interval(Duration::from_secs(10));
                 loop {
                     tokio::select! {
-                        _=probe.tick(),if budget.is_some()=>{
+                        _=probe.tick(),if budget.is_some() && lane.id==0=>{
                             if let Some((client,node))=&budget{
                                 if let Ok(Ok(stream))=tokio::time::timeout(Duration::from_secs(3),nexo_tunnel::new_outbound(&mut connection)).await{
                                     let client=client.clone();let node=node.clone();
@@ -725,7 +870,13 @@ async fn run_data(
                         Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                     change = desired.changed() => { if change.is_err() { return; } else if desired.borrow().endpoint != endpoint { break; } },
                         inbound=nexo_tunnel::next_inbound(&mut connection) => match inbound {
-                            Ok(Some(stream)) => { let snapshot=desired.clone(); let budget=budget.clone(); tasks.spawn(async move { if let Err(error)=forward_with_budget(stream,snapshot,budget,compression_supported).await { tracing::debug!("隧道逻辑流结束：{error:#}"); } }); },
+                            Ok(Some(stream)) => {
+                                lane.count.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                                let guard=ActiveStream(lane.count.clone());
+                                let snapshot=desired.clone();let budget=budget.clone();
+                                let path=lane.path.clone();
+                                tasks.spawn(async move {let _guard=guard;if let Err(error)=forward_with_budget(nexo_tunnel::into_tokio_io(stream),snapshot,budget,compression_supported,path,false).await { tracing::debug!("隧道逻辑流结束：{error:#}"); }});
+                            },
                             Ok(None) => break,
                             Err(error) => { tracing::warn!("隧道数据通道断开：{error}"); break; }
                         }
@@ -734,17 +885,22 @@ async fn run_data(
             }
             Err(error) => tracing::warn!("隧道数据连接失败，将自动重试：{error:#}"),
         }
+        if lane.id == 0 {
+            lane.enabled.send_replace(false);
+            lane.quic.send_replace(false);
+        }
         tokio::select! { _=tokio::time::sleep(Duration::from_secs(delay))=>{}, result=desired.changed()=>if result.is_err(){return;} }
         delay = (delay * 2).min(30);
     }
 }
 async fn forward_with_budget(
-    stream: yamux::Stream,
+    mut stream: impl nexo_tunnel::reliable::Io,
     mut desired: watch::Receiver<Desired>,
     budget: Option<(node_budget::Client, String)>,
     compression_supported: bool,
+    path: Arc<network::Path>,
+    quic: bool,
 ) -> Result<()> {
-    let mut stream = nexo_tunnel::into_tokio_io(stream);
     let header = tokio::time::timeout(
         Duration::from_secs(10),
         nexo_tunnel::read_logical_header(&mut stream),
@@ -764,6 +920,12 @@ async fn forward_with_budget(
     let transfer = async {
         let mut stream = nexo_tunnel::compression::wrap(stream, header.compressed);
         let mut local = connect_origin(&tunnel).await?;
+        let _flow = path.stream(nexo_protocol::transport::Flow {
+            service_id: tunnel.tunnel_id.clone(),
+            revision: tunnel.revision,
+            compressed: header.compressed,
+            quic,
+        });
         if let Some((client, node)) = budget {
             node_budget::copy(
                 &mut *local,
@@ -775,7 +937,12 @@ async fn forward_with_budget(
             )
             .await?;
         } else {
-            tokio::io::copy_bidirectional(&mut local, &mut stream).await?;
+            nexo_tunnel::transfer::copy(
+                &mut stream,
+                &mut local,
+                matches!(tunnel.protocol.as_str(), "http" | "https"),
+            )
+            .await?;
         }
         anyhow::Ok(())
     };
@@ -808,6 +975,9 @@ async fn connect_origin(tunnel: &TunnelDesiredState) -> Result<Box<dyn OriginIo>
     .await
     .context("连接本地服务超时")?
     .context("无法连接本地服务")?;
+    stream
+        .set_nodelay(true)
+        .context("设置回源连接 TCP_NODELAY 失败")?;
     // 公网 HTTPS 不等于本地 HTTPS，只有明确的回源配置才建立第二层 TLS。
     if matches!(tunnel.protocol.as_str(), "tcp" | "tcp_udp")
         || tunnel.origin_protocol.as_deref().unwrap_or("http") == "http"
@@ -818,7 +988,7 @@ async fn connect_origin(tunnel: &TunnelDesiredState) -> Result<Box<dyn OriginIo>
         tunnel.origin_protocol.as_deref() == Some("https"),
         "本地回源协议无效"
     );
-    let connector = TlsConnector::from(Arc::new(origin_tls::client_config(tunnel)?));
+    let connector = TlsConnector::from(origin_tls::shared_config(tunnel)?);
     let name = rustls::pki_types::ServerName::try_from(
         tunnel
             .origin_tls_server_name

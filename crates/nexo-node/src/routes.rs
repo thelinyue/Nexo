@@ -33,28 +33,36 @@ pub fn proxy_handler(upstream: &str) -> Result<Value> {
 
 /// 公网慢链路上并行写入大脚本可能触及 HTTP/3 单流写超时。仅协商压缩源站明确
 /// 允许公开缓存的脚本和样式，保留 Caddy 的写超时、已有内容编码及 no-transform 语义。
-pub fn tunnel_web_handler(proxy: Value) -> Value {
+pub fn tunnel_web_handler(mut proxy: Value) -> Value {
     let encoding = json!({
         "handler": "encode",
         "encodings": {"zstd": {}, "gzip": {}},
         "prefer": ["zstd", "gzip"],
         "match": {"status_code": [200], "headers": {
-            "Content-Type": ["text/javascript*", "application/javascript*", "text/css*"],
+            "Content-Type": ["text/javascript*", "application/javascript*", "text/css*", "image/svg+xml*", "application/json*", "application/manifest+json*"],
             "Cache-Control": ["public", "public,*", "*, public", "*, public,*"]
         }}
     });
     // 让同一服务的静态资源在 HTTP 连接池内等候，给其他请求及长连接留出转发名额。
+    // 独立连接池使拖动播放位置产生的 Range 请求不排在静态资源队尾。
+    // 不改写 Range/If-Range，不做动态编码或重试，也不启用忽略客户端取消的低延迟模式。
+    let mut ranges = proxy.clone();
+    ranges["transport"] = json!({"protocol":"http","max_conns_per_host":16,
+        "compression":false,"keep_alive":{"max_idle_conns_per_host":2,"idle_timeout":"15s"}});
     let mut assets = proxy.clone();
     assets["transport"] = json!({
         "protocol": "http", "max_conns_per_host": nexo_tunnel::FORWARDING_SLOTS / 2,
-        "keep_alive": {"max_idle_conns_per_host": 4}
+        "keep_alive": {"max_idle_conns_per_host": 4,"idle_timeout":"20s"}
     });
     // 回源连接可能在返回响应头前关闭。只在静态文件的只读分支重试传输错误。
     assets["load_balancing"] = json!({
         "retries": 2, "try_interval": "250ms", "retry_match": [{"method": ["GET", "HEAD"]}]
     });
+    proxy["transport"] =
+        json!({"protocol":"http","keep_alive":{"max_idle_conns_per_host":4,"idle_timeout":"30s"}});
     json!({"handler":"subroute","routes":[
-        {"match":[{"method":["GET","HEAD"],"path":["*.js","*.mjs","*.css"]}],
+        {"match":[{"method":["GET","HEAD"],"header":{"Range":["bytes=*"]}}],"handle":[ranges],"terminal":true},
+        {"match":[{"method":["GET","HEAD"],"path":["*.js","*.mjs","*.css","*.svg","*.webmanifest"]}],
          "handle":[encoding,assets],"terminal":true},
         {"handle":[proxy]}
     ]})

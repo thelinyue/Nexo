@@ -131,8 +131,14 @@ pub fn has_alternatives(db: &Connection, node: &str) -> rusqlite::Result<bool> {
 
 /// 无健康备用的服务在节点维护期间保留原 A，避免固定 IP 因重启产生额外 DNS 中断。
 /// 只保留当前授权、当前配置已写入的记录；停用、撤权、改域名或地址不能借维护绕过清理。
+// 列表投影和单项协调必须使用完全相同的维护期保留规则。
+pub(super) const PRESERVED: &str = "SELECT t.id AS service_id,n.id AS node_id FROM authorized_service_nodes s JOIN tunnels t ON t.id=s.service_id JOIN tenants w ON w.id=t.tenant_id JOIN relay_nodes n ON n.id=s.node_id JOIN public_domains p ON p.id=t.public_domain_id JOIN relay_dns_state d ON d.service_id=t.id JOIN relay_dns_records r ON r.service_id=t.id WHERE t.enabled=1 AND t.deleted_at IS NULL AND w.enabled=1 AND n.approved=1 AND n.enabled=1 AND n.removed_at IS NULL AND d.revision=t.apply_revision AND d.error IS NULL AND r.domain_id=p.id AND r.hostname=t.hostname||'.'||p.domain AND r.address=n.public_ipv4 AND r.written IS NOT NULL AND EXISTS(SELECT t.id AS service_id,n.id AS node_id FROM node_update_items i JOIN node_update_jobs j ON j.id=i.job_id WHERE i.node_id=n.id AND j.status IN ('queued','running','paused') AND i.stage NOT IN ('complete','skipped','cancelled') AND (n.maintenance=1 OR i.stage='restoring')) AND NOT EXISTS(SELECT t.id AS service_id,n.id AS node_id FROM relay_healthy_service_nodes h WHERE h.service_id=t.id AND h.node_id!=n.id)";
 pub fn preserves_dns(db: &Connection, node: &str, service: &str) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM authorized_service_nodes s JOIN tunnels t ON t.id=s.service_id JOIN tenants w ON w.id=t.tenant_id JOIN relay_nodes n ON n.id=s.node_id JOIN public_domains p ON p.id=t.public_domain_id JOIN relay_dns_state d ON d.service_id=t.id JOIN relay_dns_records r ON r.service_id=t.id WHERE s.node_id=?1 AND t.id=?2 AND t.enabled=1 AND t.deleted_at IS NULL AND w.enabled=1 AND n.approved=1 AND n.enabled=1 AND n.removed_at IS NULL AND d.revision=t.apply_revision AND d.error IS NULL AND r.domain_id=p.id AND r.hostname=t.hostname||'.'||p.domain AND r.address=n.public_ipv4 AND r.written IS NOT NULL AND EXISTS(SELECT 1 FROM node_update_items i JOIN node_update_jobs j ON j.id=i.job_id WHERE i.node_id=n.id AND j.status IN ('queued','running','paused') AND i.stage NOT IN ('complete','skipped','cancelled') AND (n.maintenance=1 OR i.stage='restoring')) AND NOT EXISTS(SELECT 1 FROM relay_healthy_service_nodes h WHERE h.service_id=t.id AND h.node_id!=n.id))",params![node,service],|r|r.get(0))
+    db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM ({PRESERVED}) WHERE node_id=?1 AND service_id=?2)"),
+        params![node, service],
+        |r| r.get(0),
+    )
 }
 
 /// 仅等待实际需要撤出的记录；同一节点上的单入口服务不参与多入口服务的 TTL 排空。

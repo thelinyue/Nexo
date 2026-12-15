@@ -17,6 +17,8 @@ test("应用图标自适应列数，图标访问与名称详情分开", async ({
     await page.getByRole("button", { name: "图标视图", exact: true }).click();
     const rows = page.locator(".page-slot:not([hidden]) .service-row");
     await expect(rows).toHaveCount(2);
+    // 等布局切换结束再测触控区，避免动画中的变换让 44px 出现亚像素误差。
+    await expect(page.locator('.service-list[data-view="icons"]')).toHaveAttribute("data-moving", "false");
     const columns = await page.locator(".service-list").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
     if (width === 320) expect(columns).toBe(3);
     if (width === 375) expect(columns).toBe(4);

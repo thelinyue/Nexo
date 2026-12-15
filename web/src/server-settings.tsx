@@ -4,9 +4,10 @@ import { Confirm, CopyButton, Loading, Notice, PageHeader, errorText, request, u
 import type { Auth } from "./ui";
 
 type Entry = { domain_id: string; hostname: string };
-type Settings = { management_entry: Entry | null; public_url: string; public_ips: string[]; relay_ipv4?: string | null; domains: { id: string; domain: string }[]; caddy_enabled: boolean; status: string; error: string | null };
-type Fields = { enabled: boolean; domain_id: string; hostname: string; relay_ipv4: string };
-const fields = (value: Settings): Fields => ({ enabled: Boolean(value.management_entry), domain_id: value.management_entry?.domain_id ?? (value.domains.length === 1 ? value.domains[0].id : ""), hostname: value.management_entry?.hostname ?? "nexo", relay_ipv4: value.relay_ipv4 ?? value.public_ips.find(ip => !ip.includes(":")) ?? "" });
+type Probe = { enabled: boolean; failover: boolean };
+type Settings = { direct_probe?: Probe; management_entry: Entry | null; public_url: string; public_ips: string[]; relay_ipv4?: string | null; domains: { id: string; domain: string }[]; caddy_enabled: boolean; status: string; error: string | null };
+type Fields = { direct_probe: Probe; enabled: boolean; domain_id: string; hostname: string; relay_ipv4: string };
+const fields = (value: Settings): Fields => ({ direct_probe: value.direct_probe ?? { enabled: false, failover: false }, enabled: Boolean(value.management_entry), domain_id: value.management_entry?.domain_id ?? (value.domains.length === 1 ? value.domains[0].id : ""), hostname: value.management_entry?.hostname ?? "nexo", relay_ipv4: value.relay_ipv4 ?? value.public_ips.find(ip => !ip.includes(":")) ?? "" });
 const statusLabel: Record<string, string> = { disabled: "未开启", pending: "正在配置", certificate_pending: "等待证书", ready: "已配置", failed: "配置失败" };
 
 /** 服务器配置独立于个人账号；期望配置与运行状态分开保存，轮询只更新状态。
@@ -52,7 +53,8 @@ export function ServerSettingsPage({ auth, active }: { auth: Auth; active: boole
       submitting.current = true;
       setBusy(true); setError(null); setMessage(null);
       try {
-        const result = await request<Settings>("/api/v1/admin/server-settings", { method: "PUT", body: JSON.stringify({ management_entry: value.enabled ? { domain_id: value.domain_id, hostname: value.hostname.trim() } : null, public_ips: settings.public_ips, ...(value.relay_ipv4 !== saved.relay_ipv4 ? { relay_ipv4: value.relay_ipv4.trim() } : {}) }) }, auth.csrf_token);
+        const probeChanged = value.direct_probe.enabled !== saved.direct_probe.enabled || value.direct_probe.failover !== saved.direct_probe.failover;
+        const result = await request<Settings>("/api/v1/admin/server-settings", { method: "PUT", body: JSON.stringify({ management_entry: value.enabled ? { domain_id: value.domain_id, hostname: value.hostname.trim() } : null, public_ips: settings.public_ips, ...(probeChanged ? { direct_probe: value.direct_probe } : {}), ...(value.relay_ipv4 !== saved.relay_ipv4 ? { relay_ipv4: value.relay_ipv4.trim() } : {}) }) }, auth.csrf_token);
         resource.setData(result); setSaved(fields(result)); setValue(fields(result)); setMessage("设置已保存。");
       } catch (e) { setError(errorText(e)); } finally { submitting.current = false; setBusy(false); }
     }}>
@@ -73,6 +75,12 @@ export function ServerSettingsPage({ auth, active }: { auth: Auth; active: boole
             <p className="helper">子域名需解析到服务器；原 IP 入口保留。</p>
           </>}
           {settings.management_entry && <div role="status"><p>{statusLabel[settings.status] ?? "正在检查"}</p>{settings.error && <p className="form-error">{settings.error}</p>}{settings.status === "ready" && <a className="text-button" href={settings.public_url} target="_blank" rel="noopener noreferrer">打开管理入口</a>}</div>}
+          {settings.direct_probe && <>
+            <div className="server-entry-toggle"><label className="service-field service-toggle-field"><span>IPv6 公网探测</span><span className="service-switch"><input type="checkbox" role="switch" checked={value.direct_probe.enabled} onChange={e => update("direct_probe", { enabled: e.target.checked, failover: false })} /><span className="service-switch-track" aria-hidden="true" /></span></label></div>
+            <p className="helper">从服务器检查直连入口，需要稳定的 IPv6 出口。</p>
+            <div className="server-entry-toggle"><label className="service-field service-toggle-field"><span>IPv6 自动故障回退</span><span className="service-switch"><input type="checkbox" role="switch" disabled={!value.direct_probe.enabled} checked={value.direct_probe.failover} onChange={e => update("direct_probe", { enabled: true, failover: e.target.checked })} /><span className="service-switch-track" aria-hidden="true" /></span></label></div>
+            <p className="helper">{value.direct_probe.failover ? "连续 3 次失败且 IPv4 入口可用时，暂撤受管 AAAA 记录。连续 2 次成功后恢复。DNS 缓存可能延迟生效。" : value.direct_probe.enabled ? "当前仅诊断，探测失败不会更改 DNS。" : "开启公网探测后可用。"}</p>
+          </>}
         </fieldset>}
         <Notice error={error} />
         {message && <p role="status" className="action-status">{message}</p>}

@@ -50,6 +50,8 @@ mod security;
 mod server_settings;
 mod service_access;
 mod service_icons;
+mod service_query;
+use service_query::query_tunnels;
 #[cfg(test)]
 mod service_update_tests;
 mod traffic;
@@ -187,6 +189,9 @@ struct Enrollment {
 struct ApproveEnrollment {}
 #[derive(Debug, Serialize, Deserialize)]
 struct Tunnel {
+    /// 本次写入已提交，但同步或状态回读失败。实际运行状态仍由 apply_status 表示。
+    #[serde(default)]
+    sync_pending: bool,
     node_group_id: Option<String>,
     preferred_node_id: Option<String>,
     node_selection: serde_json::Value,
@@ -344,6 +349,14 @@ async fn run(cli: Cli) -> Result<()> {
     // 启动配置可能改变内置节点公网地址或监听端口，不能沿用重启前的入口探测。
     connection.execute("DELETE FROM relay_public_health WHERE node_id='local'", [])?;
     let mut tunnel_runtime = transport::Runtime::new(config.public_bind);
+    tunnel_runtime.watch_grants(&mut connection)?;
+    // 只有 WAL 可用时才让统计使用独立的只读快照。其他文件系统保留原串行读取。
+    match connection.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => {
+            tunnel_runtime.analytics_reader = Some(db_path.clone())
+        }
+        _ => tracing::warn!("数据库未启用 WAL，流量分析将使用主连接"),
+    }
     tunnel_runtime.analytics = Arc::new(nexo_core::telemetry::Hub::persistent(&data_dir)?);
     // 真实进程冒烟复用正常启动流程；DNS 替身仅编译进测试程序，正式二进制不接受此入口。
     #[cfg(test)]
@@ -527,6 +540,10 @@ fn router(state: AppState) -> Router {
         .route("/api/v1/transport-identity", get(transport_identity))
         .route("/api/v1/devices/{id}", delete(delete_device))
         .route(
+            "/api/v1/devices/{id}/transport",
+            get(transport::settings::get).put(transport::settings::update),
+        )
+        .route(
             "/api/v1/devices/{id}/recovery",
             post(enrollment::create_recovery),
         )
@@ -666,6 +683,7 @@ fn initialize_database(connection: &Connection, is_new: bool) -> Result<()> {
     service_icons::migrate(connection)?;
     origin_ca::migrate(connection)?;
     nodes::migrate(connection)?;
+    connection.execute_batch("CREATE TABLE IF NOT EXISTS device_transport(device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,mode TEXT NOT NULL CHECK(mode IN ('auto','tcp','quic')))")?;
     traffic::analytics::migrate(connection)?;
     server_settings::load(connection).context("无法读取服务器设置")?;
     connection.prepare("SELECT enabled FROM tenants")?;
@@ -830,6 +848,8 @@ async fn create_tunnel(
     let access_hash = service_access::password_hash(&mut input).await?;
     let mut icon_upload = service_icons::uploads::prepare(&state, &mut input).await?;
     let id = Uuid::new_v4().to_string();
+    let ipv4 = server_settings::relay_ipv4(&state)?;
+    let snapshot;
     {
         let db = state.db.lock().map_err(|_| db_error("数据库锁不可用"))?;
         let db = db.unchecked_transaction().map_err(db_error)?;
@@ -862,17 +882,18 @@ async fn create_tunnel(
         service_access::save(&db, &id, &input, access_hash.as_deref())?;
         origin_ca::check_snapshot(&state, &db, input.device_id.as_deref())?;
         accounts::audit(&db, &session, "service_created", "service", &id)?;
+        snapshot = saved_snapshot(&db, &state, &headers, &session.tenant_id, &id, ipv4)?;
         db.commit().map_err(db_error)?;
         if let Some(upload) = &mut icon_upload {
             upload.commit();
         }
     }
-    reverse_proxy::changed(
+    let pending = reverse_proxy::sync_pending(
         &state,
         input.service_mode.as_deref() != Some(reverse_proxy::MODE),
     )
-    .await?;
-    read_tunnel(&state, &session.tenant_id, &id, &headers).map(Json)
+    .await;
+    Ok(Json(saved_response(&state, &headers, snapshot, pending)))
 }
 async fn update_tunnel(
     State(state): State<AppState>,
@@ -884,6 +905,8 @@ async fn update_tunnel(
     let access_hash = service_access::password_hash(&mut input).await?;
     let mut icon_upload = service_icons::uploads::prepare(&state, &mut input).await?;
     let runtime_changed;
+    let ipv4 = server_settings::relay_ipv4(&state)?;
+    let snapshot;
     {
         let _dns_guard = state.tunnel_runtime.direct.dns_lock.lock().await;
         let db = state.db.lock().map_err(|_| db_error("数据库锁不可用"))?;
@@ -980,19 +1003,19 @@ async fn update_tunnel(
         service_access::save(&db, &id, &input, access_hash.as_deref())?;
         origin_ca::check_snapshot(&state, &db, input.device_id.as_deref())?;
         accounts::audit(&db, &session, "service_updated", "service", &id)?;
+        snapshot = saved_snapshot(&db, &state, &headers, &session.tenant_id, &id, ipv4)?;
         db.commit().map_err(db_error)?;
         if let Some(upload) = &mut icon_upload {
             upload.commit();
         }
     }
-    if runtime_changed {
-        reverse_proxy::changed(
+    let pending = runtime_changed
+        && reverse_proxy::sync_pending(
             &state,
             input.service_mode.as_deref() != Some(reverse_proxy::MODE),
         )
-        .await?;
-    }
-    read_tunnel(&state, &session.tenant_id, &id, &headers).map(Json)
+        .await;
+    Ok(Json(saved_response(&state, &headers, snapshot, pending)))
 }
 async fn delete_tunnel(
     State(state): State<AppState>,
@@ -1013,8 +1036,48 @@ async fn delete_tunnel(
         accounts::audit(&db, &session, "service_deleted", "service", &id)?;
         db.commit().map_err(db_error)?;
     }
-    reverse_proxy::changed(&state, !is_proxy).await?;
-    Ok(Json(serde_json::json!({"deleted":true,"id":id})))
+    let pending = reverse_proxy::sync_pending(&state, !is_proxy).await;
+    Ok(Json(
+        serde_json::json!({"deleted":true,"id":id,"sync_pending":pending}),
+    ))
+}
+
+fn saved_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut saved: Tunnel,
+    pending: bool,
+) -> Tunnel {
+    if !pending {
+        match read_tunnel(state, &saved.tenant_id, &saved.id, headers) {
+            Ok(current) => return current,
+            Err(error) => eprintln!("服务已保存，读取生效状态失败：{}", error.message),
+        }
+    }
+    saved.sync_pending = true;
+    saved
+}
+
+fn saved_snapshot(
+    db: &Connection,
+    state: &AppState,
+    headers: &HeaderMap,
+    tenant: &str,
+    id: &str,
+    ipv4: Option<std::net::Ipv4Addr>,
+) -> Result<Tunnel, ApiError> {
+    query_tunnels(
+        db,
+        tenant,
+        Some(id),
+        headers,
+        state.config.caddy.http_port(),
+        ipv4,
+    )
+    .map_err(db_error)?
+    .into_iter()
+    .next()
+    .ok_or_else(|| db_error("无法读取待提交的服务"))
 }
 fn read_tunnel(
     state: &AppState,
@@ -1060,6 +1123,8 @@ async fn set_tunnel_enabled(
     let session = require_write(&state, &headers)?;
     let is_proxy;
     let changed;
+    let ipv4 = server_settings::relay_ipv4(&state)?;
+    let snapshot;
     {
         let connection = state.db.lock().map_err(|_| db_error("数据库锁不可用"))?;
         let connection = connection.unchecked_transaction().map_err(db_error)?;
@@ -1071,12 +1136,11 @@ async fn set_tunnel_enabled(
         if changed {
             accounts::audit(&connection, &session, "service_toggled", "service", &id)?;
         }
+        snapshot = saved_snapshot(&connection, &state, &headers, &session.tenant_id, &id, ipv4)?;
         connection.commit().map_err(db_error)?;
     }
-    if changed {
-        reverse_proxy::changed(&state, !is_proxy).await?;
-    }
-    read_tunnel(&state, &session.tenant_id, &id, &headers).map(Json)
+    let pending = changed && reverse_proxy::sync_pending(&state, !is_proxy).await;
+    Ok(Json(saved_response(&state, &headers, snapshot, pending)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1107,6 +1171,12 @@ async fn batch_set_tunnels_enabled(
     let session = require_write(&state, &headers)?;
     let mut has_tunnels = false;
     let mut any_changed = false;
+    let local_ipv4 = server_settings::relay_ipv4(&state)?;
+    let selected = input
+        .tunnel_ids
+        .iter()
+        .collect::<std::collections::HashSet<_>>();
+    let mut saved;
     {
         let db = state.db.lock().map_err(|_| db_error("数据库锁不可用"))?;
         let tx = db.unchecked_transaction().map_err(db_error)?;
@@ -1122,27 +1192,24 @@ async fn batch_set_tunnels_enabled(
                 accounts::audit(&tx, &session, "service_toggled", "service", id)?;
             }
         }
-        tx.commit().map_err(db_error)?;
-    }
-    if any_changed {
-        reverse_proxy::changed(&state, has_tunnels).await?;
-    }
-    let local_ipv4 = server_settings::relay_ipv4(&state)?;
-    let db = state.db.lock().map_err(|_| db_error("数据库锁不可用"))?;
-    Ok(Json(
-        query_tunnels(
-            &db,
+        saved = query_tunnels(
+            &tx,
             &session.tenant_id,
             None,
             &headers,
             state.config.caddy.http_port(),
             local_ipv4,
         )
-        .map_err(db_error)?
-        .into_iter()
-        .filter(|item| input.tunnel_ids.contains(&item.id))
-        .collect(),
-    ))
+        .map_err(db_error)?;
+        saved.retain(|item| selected.contains(&item.id));
+        tx.commit().map_err(db_error)?;
+    }
+    if any_changed && reverse_proxy::sync_pending(&state, has_tunnels).await {
+        for item in &mut saved {
+            item.sync_pending = true;
+        }
+    }
+    Ok(Json(saved))
 }
 async fn batch_delete_tunnels(
     State(state): State<AppState>,
@@ -1165,8 +1232,10 @@ async fn batch_delete_tunnels(
         }
         tx.commit().map_err(db_error)?;
     }
-    reverse_proxy::changed(&state, has_tunnels).await?;
-    Ok(Json(serde_json::json!({"deleted_ids":input.tunnel_ids})))
+    let pending = reverse_proxy::sync_pending(&state, has_tunnels).await;
+    Ok(Json(
+        serde_json::json!({"deleted_ids":input.tunnel_ids,"sync_pending":pending}),
+    ))
 }
 
 async fn list_domains(
@@ -1391,89 +1460,6 @@ async fn domain_events(
     ))
 }
 
-fn query_tunnels(
-    connection: &Connection,
-    tenant: &str,
-    only: Option<&str>,
-    headers: &HeaderMap,
-    http_port: u16,
-    local_ipv4: Option<std::net::Ipv4Addr>,
-) -> rusqlite::Result<Vec<Tunnel>> {
-    // Host 仅用于当前响应的地址展示，不参与监听或身份校验；不猜测 127.0.0.1 为公网地址。
-    let authority = headers
-        .get(axum::http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok());
-    let sql="SELECT t.id,t.tenant_id,t.device_id,d.name,t.name,t.protocol,t.local_address,t.local_port,t.public_port,t.hostname,t.enabled,t.apply_status,t.apply_error,t.apply_revision,t.public_domain_id,t.deleted_at,p.domain,t.lan_redirect_enabled,CASE WHEN t.protocol IN ('tcp','udp','tcp_udp') THEN NULL ELSE COALESCE(t.origin_protocol,'http') END,t.service_mode,t.access_mode,t.protocol_statuses,t.http_redirect_enabled,t.https_port,t.ipv6_direct_enabled,t.icon_id,t.origin_tls_verification,t.origin_ca_pem,t.compression_enabled FROM tunnels t LEFT JOIN devices d ON d.id=t.device_id LEFT JOIN public_domains p ON p.id=t.public_domain_id WHERE t.tenant_id=?1 AND t.deleted_at IS NULL AND (?2 IS NULL OR t.id=?2) ORDER BY t.created_at DESC";
-    let mut q = connection.prepare(sql)?;
-    let rows = q
-        .query_map(params![tenant, only], |row| {
-            let port: Option<u16> = row.get(8)?;
-            let hostname: Option<String> = row.get(9)?;
-            let protocol: String = row.get(5)?;
-            let public_domain: Option<String> = row.get(16)?;
-            let https_port: u16 = row.get(23)?;
-            let public_address = if protocol=="tcp" && hostname.is_some() && public_domain.is_some() {
-                port.map(|port|format!("{}.{}:{port}",hostname.as_deref().unwrap(),public_domain.as_deref().unwrap()))
-            } else if nexo_tunnel::udp::is_port(&protocol) {
-                port.zip(authority.as_ref())
-                    .map(|(port, authority)| format!("{}:{port}", authority.host()))
-            } else {
-                hostname
-                    .as_ref()
-                    .zip(public_domain.as_ref())
-                    .map(|(host, domain)| {
-                        if protocol == "http" && http_port != 80 {
-                            format!("http://{host}.{domain}:{http_port}")
-                        } else {
-                            https_ports::url(&protocol, &format!("{host}.{domain}"), https_port)
-                        }
-                    })
-            };
-            Ok(Tunnel {
-                node_group_id:connection.query_row("SELECT node_group_id FROM tunnels WHERE id=?1",[row.get::<_,String>(0)?],|r|r.get(0))?,
-                preferred_node_id:connection.query_row("SELECT preferred_node_id FROM tunnels WHERE id=?1",[row.get::<_,String>(0)?],|r|r.get(0))?,
-                node_selection:connection.query_row("SELECT node_id,reason,selected_at FROM relay_selection WHERE service_id=?1",[row.get::<_,String>(0)?],|r|Ok(serde_json::json!({"node_id":r.get::<_,String>(0)?,"reason":r.get::<_,String>(1)?,"selected_at":r.get::<_,i64>(2)?}))).optional()?.unwrap_or(serde_json::Value::Null),
-                node_ids: nodes::services::ids(connection,&row.get::<_,String>(0)?)?,
-                distribution_mode: connection.query_row("SELECT distribution_mode FROM tunnels WHERE id=?1",[row.get::<_,String>(0)?],|r|r.get(0))?,
-                node_statuses: nodes::services::statuses(connection,&row.get::<_,String>(0)?)?,
-                node_entry: nodes::entry::summary(connection, tenant, &row.get::<_,String>(0)?, local_ipv4)?,
-                icon_id: row.get(25)?,
-                protocol_statuses: serde_json::from_str(&row.get::<_, String>(21)?)
-                    .unwrap_or_default(),
-                access_mode: row.get(20)?,
-                service_mode: row.get(19)?,
-                id: row.get(0)?,
-                tenant_id: row.get(1)?,
-                device_id: row.get(2)?,
-                device_name: row.get(3)?,
-                name: row.get(4)?,
-                protocol,
-                origin_protocol: row.get(18)?,
-                origin_tls_verification: row.get(26)?,
-                origin_ca_pem: row.get(27)?,
-                local_address: row.get(6)?,
-                local_port: row.get(7)?,
-                public_port: port,
-                https_port,
-                ipv6_direct_enabled: row.get(24)?,
-                direct_status: direct::status(connection, &row.get::<_, String>(0)?),
-                hostname: hostname.clone(),
-                enabled: row.get::<_, i64>(10)? != 0,
-                lan_redirect_enabled: row.get(17)?,
-                http_redirect_enabled: row.get(22)?,
-                compression_enabled: row.get(28)?,
-                apply_status: row.get(11)?,
-                apply_error: row.get(12)?,
-                apply_revision: row.get(13)?,
-                public_address,
-                public_domain,
-                deletion_pending: false,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
 /// 在同一个数据库锁内分配端口并验证归属，防止跨工作空间绑定 Agent/域名或并发抢占端口。
 fn prepare_tunnel(
     db: &Connection,
@@ -1673,22 +1659,24 @@ fn desired_tunnels_from_db(
     device_id: &str,
 ) -> Result<Vec<TunnelDesiredState>> {
     let mut q=connection.prepare("SELECT id,protocol,local_address,local_port,hostname,origin_protocol,origin_tls_server_name,origin_tls_verification,origin_ca_pem,apply_revision,enabled FROM tunnels WHERE device_id=?1 AND service_mode='tunnel' AND deleted_at IS NULL AND EXISTS(SELECT 1 FROM tenants w WHERE w.id=tunnels.tenant_id AND w.enabled=1)")?;
-    let mapped = q.query_map(params![device_id], |row| {
-        Ok(TunnelDesiredState {
-            tunnel_id: row.get(0)?,
-            protocol: row.get(1)?,
-            local_address: row.get(2)?,
-            local_port: row.get(3)?,
-            hostname: row.get(4)?,
-            origin_protocol: row.get(5)?,
-            origin_tls_server_name: row.get(6)?,
-            origin_tls_verification: row.get(7)?,
-            origin_ca_pem: row.get(8)?,
-            revision: row.get(9)?,
-            enabled: row.get::<_, i64>(10)? != 0,
-        })
-    })?;
+    let mapped = q.query_map(params![device_id], desired_row)?;
     Ok(mapped.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn desired_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelDesiredState> {
+    Ok(TunnelDesiredState {
+        tunnel_id: row.get(0)?,
+        protocol: row.get(1)?,
+        local_address: row.get(2)?,
+        local_port: row.get(3)?,
+        hostname: row.get(4)?,
+        origin_protocol: row.get(5)?,
+        origin_tls_server_name: row.get(6)?,
+        origin_tls_verification: row.get(7)?,
+        origin_ca_pem: row.get(8)?,
+        revision: row.get(9)?,
+        enabled: row.get::<_, i64>(10)? != 0,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -1806,11 +1794,13 @@ mod tests {
 
     pub(super) fn domain_fixture() -> (AppState, HeaderMap) {
         use sha2::{Digest, Sha256};
-        let db = Connection::open_in_memory().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
         initialize_database(&db, true).unwrap();
         db.execute("INSERT INTO users (id,tenant_id,username,role,password_hash,created_at) VALUES ('u','default','admin','system_admin','unused',0)", []).unwrap();
         let digest = |value: &str| hex::encode(Sha256::digest(value.as_bytes()));
         db.execute("INSERT INTO auth_sessions (id,user_id,tenant_id,session_digest,csrf_digest,created_at,last_seen_at,expires_at) VALUES ('s','u','default',?1,?2,0,0,?3)", params![digest("domain-test"), digest("csrf-test"), unix_now() + 3600]).unwrap();
+        let runtime = transport::Runtime::new("127.0.0.1".parse().unwrap());
+        runtime.watch_grants(&mut db).unwrap();
         let state = AppState {
             agent_releases: Arc::new(agent_release::Catalog::default()),
             config: Arc::new(config::Config {
@@ -1825,7 +1815,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            tunnel_runtime: Arc::new(transport::Runtime::new("127.0.0.1".parse().unwrap())),
+            tunnel_runtime: Arc::new(runtime),
             db: Arc::new(Mutex::new(db)),
             data_dir: PathBuf::new(),
             domain_runtime: Arc::new(domain_runtime::DomainRuntimeManager::new(

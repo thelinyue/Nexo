@@ -17,7 +17,10 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompat
 pub mod compression;
 pub mod control_diagnostics;
 pub mod identity;
+pub mod lanes;
 pub mod observation;
+pub mod reliable;
+pub mod transfer;
 pub mod udp;
 
 pub const PROTOCOL_VERSION: u8 = 2;

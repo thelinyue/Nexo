@@ -14,6 +14,42 @@ fn fixture() -> (AppState, HeaderMap) {
 }
 
 #[tokio::test]
+async fn committed_service_survives_runtime_status_failure() {
+    let (state, headers) = fixture();
+    state.db.lock().unwrap().execute_batch("CREATE TRIGGER fail_status BEFORE UPDATE OF apply_error ON tunnels BEGIN SELECT RAISE(ABORT,'模拟状态写入失败'); END;").unwrap();
+    let Json(created) = create_tunnel(State(state.clone()), headers.clone(), Json(input("late")))
+        .await
+        .unwrap();
+    assert!(created.sync_pending);
+    let mut edit = input("late");
+    edit.local_port = 4001;
+    let Json(saved) = update_tunnel(
+        State(state.clone()),
+        headers.clone(),
+        Path(created.id.clone()),
+        Json(edit),
+    )
+    .await
+    .unwrap();
+    assert!(saved.sync_pending);
+    assert_eq!(
+        read_tunnel(&state, "default", &created.id, &headers)
+            .unwrap()
+            .local_port,
+        4001
+    );
+    let Json(result) = delete_tunnel(
+        State(state.clone()),
+        headers.clone(),
+        Path(created.id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["deleted"], true);
+    assert!(read_tunnel(&state, "default", &created.id, &headers).is_err());
+}
+
+#[tokio::test]
 async fn direct_crud_without_agents_preserves_mode_and_domain_uniqueness() {
     let (state, headers) = fixture();
     let Json(created) = create_tunnel(State(state.clone()), headers.clone(), Json(input("app")))

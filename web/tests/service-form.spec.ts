@@ -131,6 +131,11 @@ test("窄屏两个地址组保持同行，长地址仍可编辑且保存按钮�
   await openServiceEditor(page);
   const dialog = page.getByRole("dialog", { name: "创建服务" });
   await dialog.getByLabel("服务名称").fill("家庭 NAS");
+  if (page.viewportSize()?.width === 812) {
+    const height = await dialog.locator(".modal-actions").evaluate(el => el.getBoundingClientRect().height);
+    console.log(`812×375 创建服务底栏 ${height}px`);
+    expect(height).toBeLessThanOrEqual(68);
+  }
   await dialog.getByLabel("内网地址", { exact: true }).fill("192.168.1.10");
   await dialog.getByLabel("内网端口").fill("65535");
   await dialog.getByLabel("主机名").fill("nas");

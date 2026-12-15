@@ -1,20 +1,24 @@
-import { useContext, useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useContext, useEffect, useId, useState } from "react";
 import type { ReactNode } from "react";
-import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, RotateCcw } from "./icons";
+import { ChevronDown, ChevronRight, RotateCcw } from "./icons";
 import type { ManagedWorkspace } from "./accounts";
 import { WorkspaceContext, WorkspaceLabelContext, Confirm, Notice, Loading, PageHeader, dateText, request, useApi, useResource } from "./ui";
 import type { Auth, Device, Domain, Tunnel } from "./ui";
 import { PageNavigationContext, useResourceDeletions } from "./navigation";
 import { bytes, QuotaSummary } from "./traffic-quota";
 import "./home.css";
-import { TrafficEye } from "./traffic-eye";
+import { TrafficReadings, type Range, type Rates } from "./traffic-readings";
+const TrafficEye = lazy(() => import("./traffic-eye"));
+const views = { overview: "概览", eye: "流量天眼", usage: "用量与额度" } as const;
+type View = keyof typeof views;
+function initialView(): View {
+  const params = new URLSearchParams(location.search);
+  const view = params.get("home_view");
+  if (view === "overview" || view === "usage" || view === "eye") return view;
+  return params.has("eye_mode") || params.has("eye_range") ? "eye" : "overview";
+}
 
 type User = { id: string; username: string; workspace_id: string; enabled: boolean };
-type Rates = { to_origin: number; to_public: number };
-type Realtime = { sampled_at: number | null; status: "collecting" | "ready" | "stale"; rates: Rates };
-type Point = { at: number; seconds: number; covered_seconds: number; bytes: Rates; rates: Rates | null };
-type History = { start: number; end: number; step: number; sampled_at: number | null; total: Rates; points: Point[] };
-type Range = "1h" | "24h" | "7d";
 type UsagePeriod = { start: number; total: Rates; partial: boolean };
 type Usage = { timezone: string; sampled_at: number | null; started_at: number; reset_at: number | null; reset_users: number; today: UsagePeriod; week: UsagePeriod; month: UsagePeriod };
 const ranges: [Range, string][] = [["1h", "1 小时"], ["24h", "24 小时"], ["7d", "7 天"]];
@@ -26,118 +30,11 @@ function useVisible(active: boolean) {
   return active && visible;
 }
 
-/** 图表按实际容器尺寸绘制，不缩放文字或压扁手机曲线。
- * 缺口及不完整采样拆成独立线段，渐变与折线使用同一分段，避免暗示未采集时段有流量。
- * 指针、点按与原生 range 共用选点状态；range 仅视觉隐藏，保留键盘和读屏语义。
- */
-function TrafficChart({ history }: { history: History }) {
-  const id = useId();
-  const plot = useRef<HTMLDivElement>(null);
-  const tooltip = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ width: 600, height: 220 });
-  const [tipWidth, setTipWidth] = useState(210);
-  const [selected, setSelected] = useState<number | null>(null);
-  const [showTip, setShowTip] = useState(false);
-  useEffect(() => {
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry.contentRect.width > 0) setSize({ width: entry.contentRect.width, height: entry.contentRect.height });
-    });
-    if (plot.current) observer.observe(plot.current);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    if (!showTip) return;
-    const observer = new ResizeObserver(([entry]) => setTipWidth(entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width));
-    if (tooltip.current) observer.observe(tooltip.current);
-    const dismiss = (event: PointerEvent) => { if (!plot.current?.contains(event.target as Node)) setShowTip(false); };
-    document.addEventListener("pointerdown", dismiss);
-    return () => { observer.disconnect(); document.removeEventListener("pointerdown", dismiss); };
-  }, [showTip]);
-  const points = history.points;
-  const index = Math.max(0, Math.min(selected ?? points.length - 1, points.length - 1));
-  const point = points[index];
-  const peak = Math.max(0, ...points.flatMap(item => item.rates ? [item.rates.to_origin, item.rates.to_public] : []));
-  const unitIndex = Math.min(4, Math.max(0, Math.floor(Math.log(Math.max(1, peak)) / Math.log(1024))));
-  const unit = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"][unitIndex];
-  const divisor = 1024 ** unitIndex;
-  const max = peak ? Math.ceil(peak / divisor * 1.1) * divisor : 1;
-  const left = 38, right = Math.max(left + 1, size.width - 8), top = 26, bottom = size.height - 28;
-  const x = (at: number) => left + (at - history.start) / Math.max(1, history.end - history.start) * (right - left);
-  const y = (value: number) => bottom - value / max * (bottom - top);
-  const segments: number[][] = [];
-  points.forEach((item, i) => {
-    if (!item.rates) return;
-    const previous = points[i - 1];
-    const continuous = previous?.rates && previous.covered_seconds >= previous.seconds - 1 && item.covered_seconds >= item.seconds - 1 && item.at === previous.at + previous.seconds;
-    if (continuous) segments[segments.length - 1].push(i);
-    else segments.push([i]);
-  });
-  const line = (segment: number[], direction: keyof Rates) => segment.map((i, n) => `${n ? "L" : "M"}${x(points[i].at)},${y(points[i].rates![direction])}`).join(" ");
-  const choose = (clientX: number) => {
-    const box = plot.current!.getBoundingClientRect();
-    const at = history.start + Math.max(0, Math.min(1, (clientX - box.left - left) / (right - left))) * (history.end - history.start);
-    const nearest = points.reduce((best, item, i) => Math.abs(item.at - at) < Math.abs(points[best].at - at) ? i : best, 0);
-    setSelected(nearest); setShowTip(true);
-  };
-  const tickCount = size.width < 540 ? 3 : 5;
-  const crossesDay = new Date(history.start * 1000).toDateString() !== new Date(history.end * 1000).toDateString();
-  const tickText = (at: number) => new Date(at * 1000).toLocaleString("zh-CN", crossesDay ? { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false } : { hour: "2-digit", minute: "2-digit", hour12: false });
-  const reading = point ? `${dateText(point.at)} · ${point.rates ? `发往内网 ${bytes(point.rates.to_origin, true)} · 返回公网 ${bytes(point.rates.to_public, true)}${point.covered_seconds < point.seconds - 1 ? " · 部分时间未采集" : ""}` : "此时段未采集"}` : "尚无采集记录";
-  const cursorX = point ? x(point.at) : left;
-  const tipLeft = Math.max(4, Math.min(size.width - tipWidth - 4, cursorX + 14 + tipWidth <= size.width ? cursorX + 14 : cursorX - tipWidth - 14));
-  return <div className="traffic-chart">
-    <div className="traffic-legend"><span className="to-origin">发往内网</span><span className="to-public">返回公网</span></div>
-    <div ref={plot} className="chart-plot" onPointerMove={event => { if (event.pointerType === "mouse" && points.length) choose(event.clientX); }} onPointerLeave={event => { if (event.pointerType === "mouse") setShowTip(false); }} onClick={event => { if (points.length) choose(event.clientX); }}>
-      {points.some(item => item.covered_seconds > 0) ? <svg viewBox={`0 0 ${size.width} ${size.height}`} role="img" aria-label="双向速率趋势，点按图表或使用键盘选择时间点">
-        <defs>{(["origin", "public"] as const).map(direction => <linearGradient key={direction} id={`${id}-${direction}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={direction === "origin" ? "var(--primary)" : "var(--chart-public)"} stopOpacity=".12" /><stop offset="100%" stopColor={direction === "origin" ? "var(--primary)" : "var(--chart-public)"} stopOpacity="0" /></linearGradient>)}</defs>
-        <text x="0" y="13" className="chart-axis">{unit}</text>
-        {[max, max / 2, 0].map(value => <g key={value}><line x1={left} x2={right} y1={y(value)} y2={y(value)} className="chart-grid" /><text x={left - 8} y={y(value) + 4} textAnchor="end" className="chart-axis">{(value / divisor).toLocaleString("zh-CN", { maximumFractionDigits: 1 })}</text></g>)}
-        {(["to_origin", "to_public"] as const).map(direction => {
-          const color = direction === "to_origin" ? "origin" : "public";
-          return <g key={direction}>{segments.map((segment, n) => <g key={n}>
-            {segment.length > 1 && <path className="chart-area" d={`${line(segment, direction)} L${x(points[segment[segment.length - 1]].at)},${bottom} L${x(points[segment[0]].at)},${bottom} Z`} fill={`url(#${id}-${color})`} />}
-            <path d={line(segment, direction)} className={`chart-${color}`} />
-            {segment.length === 1 && <circle cx={x(points[segment[0]].at)} cy={y(points[segment[0]].rates![direction])} r="2.5" className={`chart-${color}-dot`} />}
-          </g>)}</g>;
-        })}
-        {Array.from({ length: tickCount }, (_, i) => {
-          const at = history.start + (history.end - history.start) * i / (tickCount - 1);
-          return <text key={i} x={x(at)} y={size.height - 5} textAnchor={i === 0 ? "start" : i === tickCount - 1 ? "end" : "middle"} className="chart-axis chart-time">{tickText(at)}</text>;
-        })}
-        {selected !== null && point && <g className="chart-selection"><line x1={cursorX} x2={cursorX} y1={top} y2={bottom} className="chart-cursor" />{point.rates && <><circle cx={cursorX} cy={y(point.rates.to_origin)} r="4" className="chart-origin-dot chart-selected-dot" /><circle cx={cursorX} cy={y(point.rates.to_public)} r="4" className="chart-public-dot chart-selected-dot" /></>}</g>}
-      </svg> : <p className="traffic-empty">尚无采集记录</p>}
-      {point && <input className="chart-keyboard sr-only" type="range" min="0" max={points.length - 1} value={index} aria-label="查看流量时间点" aria-describedby={`${id}-hint`} aria-valuetext={reading} onFocus={() => { setSelected(index); setShowTip(true); }} onBlur={() => setShowTip(false)} onChange={event => { setSelected(Number(event.target.value)); setShowTip(true); }} onKeyDown={event => { if (event.key === "Escape") setShowTip(false); }} />}
-      {showTip && point && <div ref={tooltip} className="chart-tooltip" style={{ left: tipLeft }} aria-hidden="true"><time>{dateText(point.at)}</time>{point.rates ? <><span>发往内网 <strong>{bytes(point.rates.to_origin, true)}</strong></span><span>返回公网 <strong>{bytes(point.rates.to_public, true)}</strong></span>{point.covered_seconds < point.seconds - 1 && <small>部分时间未采集</small>}</> : <span>此时段未采集</span>}</div>}
-    </div>
-    {point && <p id={`${id}-hint`} className="chart-hint">点按图表或用方向键选择时间点</p>}
-    {selected !== null && point && <p className="chart-reading">{reading}</p>}
-  </div>;
-}
-
-function TrafficReadings({ active, base, query, range, rangeControl }: { active: boolean; base: string; query: string; range: Range; rangeControl: ReactNode }) {
-  const realtime = useResource(() => request<Realtime>(`${base}/realtime?${query}`), active);
-  const history = useResource(() => request<History>(`${base}/history?${query}&range=${range}`), active, 60000);
-  const live = realtime.data;
-  const ready = live?.status === "ready";
-  return <>
-    <Notice error={realtime.error} updatedAt={realtime.updatedAt} onRetry={() => void realtime.reload()} />
-    <div className="traffic-numbers">
-      {([["to_origin", "发往内网", ArrowDownLeft], ["to_public", "返回公网", ArrowUpRight]] as const).map(([direction, label, Icon]) => <div key={direction}><span><Icon size={16} />{label}<small>实时</small></span><strong>{ready ? <>{bytes(live.rates[direction], true).split(" ")[0]} <small>{bytes(live.rates[direction], true).split(" ")[1]}</small></> : "—"}</strong></div>)}
-    </div>
-    {live && !ready && <p className="helper" role="status">{live.status === "collecting" ? "正在采集实时速率…" : "采集暂未更新，请稍后重试。"}</p>}
-    <Notice error={history.error} updatedAt={history.updatedAt} onRetry={() => void history.reload()} />
-    <div className="traffic-trend-heading"><h3>速率趋势</h3>{rangeControl}</div>
-    {!history.data && history.busy && <Loading />}
-    {history.data && <><TrafficChart history={history.data} /><div className="traffic-total"><span>时段累计</span><strong>{bytes(history.data.total.to_origin + history.data.total.to_public)}</strong><small>发往内网 {bytes(history.data.total.to_origin)} · 返回公网 {bytes(history.data.total.to_public)}</small></div></>}
-    {live?.sampled_at && <p className="traffic-updated">速率更新于 {dateText(live.sampled_at)}</p>}
-  </>;
-}
-
 /** 日历用量只按用户切换，图表筛选不能改变这三项数字的含义。 */
 function TrafficUsage({ active, admin, user, csrf }: { active: boolean; admin: boolean; user?: User; csrf?: string | null }) {
   const base = admin ? "/api/v1/admin/traffic" : "/api/v1/traffic";
   const query = user ? `?user_id=${encodeURIComponent(user.id)}` : "";
-  const usage = useResource(() => request<Usage>(`${base}/usage${query}`), active);
+  const usage = useResource(signal => request<Usage>(`${base}/usage${query}`, { signal }), active, 60000);
   const data = usage.data;
   const [confirm, setConfirm] = useState(false);
   const [notice, setNotice] = useState("");
@@ -165,9 +62,9 @@ function TrafficUsage({ active, admin, user, csrf }: { active: boolean; admin: b
 }
 
 /** 用户筛选只作用于统计；跨用户接口仍以当前管理员会话鉴权，不改资源管理空间。 */
-function TrafficPanel({ active, auth, managed, ownTunnels }: { active: boolean; auth: Auth; managed: ManagedWorkspace | null; ownTunnels: ReturnType<typeof useResource<Tunnel[]>> }) {
+function TrafficPanel({ view, active, auth, managed, ownTunnels }: { active: boolean; auth: Auth; managed: ManagedWorkspace | null; view: View; ownTunnels: ReturnType<typeof useResource<Tunnel[]>> }) {
   const admin = auth.role === "system_admin";
-  const users = useResource(() => request<User[]>("/api/v1/admin/users"), active && admin);
+  const users = useResource(signal => request<User[]>("/api/v1/admin/users", { signal }), active && admin, 60000);
   const [choice, setChoice] = useState<string | null>(managed ? null : new URLSearchParams(location.search).get("eye_user") ?? "");
   const [search, setSearch] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -191,32 +88,39 @@ function TrafficPanel({ active, auth, managed, ownTunnels }: { active: boolean; 
     <div id={`${filterId}-users`} hidden={!filtersOpen}>{admin && <div className="traffic-user-filter"><label>搜索统计用户<input type="search" placeholder="输入用户名" value={search} onChange={event => setSearch(event.target.value)} /></label><label>统计用户<select aria-label="统计用户" value={selected ?? ""} disabled={!users.data} onChange={event => { setChoice(event.target.value); setNotice(null); const url = new URL(location.href); url.searchParams.delete("eye_tunnel"); history.replaceState(history.state, "", url); }}><option value="">全部用户</option>{users.data?.filter(item => item.id === selected || item.username.toLowerCase().includes(search.trim().toLowerCase())).map(item => <option key={item.id} value={item.id}>{item.username}{item.id === auth.user_id ? "（我）" : ""}{!item.enabled ? "（已停用）" : ""}</option>)}</select></label></div>}</div>
     {admin && <Notice error={users.error} updatedAt={users.updatedAt} onRetry={() => void users.reload()} />}
     {notice && <p className="helper" role="status">{notice}</p>}
-    {scopeReady && <TrafficScope key={admin ? selected : "own"} active={active} admin={admin} user={selectedUser} range={range} ownTunnels={ownTunnels} ownWorkspace={managed?.id ?? auth.workspace_id} filtersOpen={filtersOpen} filterId={`${filterId}-tunnels`} rangeControl={<div className="traffic-ranges" role="group" aria-label="流量时间范围">{ranges.map(([value, label]) => <button aria-label={label} key={value} aria-pressed={range === value} onClick={() => setRange(value)}>{label.replaceAll(" ", "")}</button>)}</div>} />}
-    {scopeReady && <TrafficUsage key={`usage:${admin ? selected : "own"}`} active={active} admin={admin} user={selectedUser} csrf={auth.csrf_token} />}
+    {scopeReady && <TrafficScope view={view} key={admin ? selected : "own"} active={active} admin={admin} user={selectedUser} range={range} ownTunnels={ownTunnels} ownWorkspace={managed?.id ?? auth.workspace_id} filtersOpen={filtersOpen} filterId={`${filterId}-tunnels`} rangeControl={<div className="traffic-ranges" role="group" aria-label="流量时间范围">{ranges.map(([value, label]) => <button aria-label={label} key={value} aria-pressed={range === value} onClick={() => setRange(value)}>{label.replaceAll(" ", "")}</button>)}</div>} />}
+    {scopeReady && view === "usage" && <TrafficUsage key={`usage:${admin ? selected : "own"}`} active={active} admin={admin} user={selectedUser} csrf={auth.csrf_token} />}
   </section>;
 }
 
-function TrafficScope({ active, admin, user, range, ownTunnels, ownWorkspace, filtersOpen, filterId, rangeControl }: { active: boolean; admin: boolean; user?: User; range: Range; ownTunnels: ReturnType<typeof useResource<Tunnel[]>>; ownWorkspace?: string; filtersOpen: boolean; filterId: string; rangeControl: ReactNode }) {
-  const [tunnel, setTunnel] = useState(new URLSearchParams(location.search).get("eye_tunnel") ?? "");
-  const canSelect = !admin || Boolean(user);
+function TrafficScope({ view, active, admin, user, range, ownTunnels, ownWorkspace, filtersOpen, filterId, rangeControl }: { active: boolean; admin: boolean; user?: User; range: Range; view: View; ownTunnels: ReturnType<typeof useResource<Tunnel[]>>; ownWorkspace?: string; filtersOpen: boolean; filterId: string; rangeControl: ReactNode }) {
+  const [requested, setTunnel] = useState(new URLSearchParams(location.search).get("eye_tunnel") ?? "");
+  const [mode, setMode] = useState(() => new URLSearchParams(location.search).get("eye_mode") === "reverse_proxy" ? "reverse_proxy" : "tunnel");
+  const proxy = view === "eye" && mode === "reverse_proxy";
+  const canSelect = !proxy && (!admin || Boolean(user));
   // 当前展示空间复用概览请求；其他空间保持独立生命周期，避免跨空间迟到结果混入。
   const shared = !admin || Boolean(user && user.workspace_id === ownWorkspace);
-  const otherTunnels = useResource(() => request<Tunnel[]>(`/api/v1/admin/workspaces/${encodeURIComponent(user!.workspace_id)}/tunnels`), active && canSelect && !shared);
+  const otherTunnels = useResource(signal => request<Tunnel[]>(`/api/v1/admin/workspaces/${encodeURIComponent(user!.workspace_id)}/tunnels`, { signal }), active && canSelect && !shared, 15000);
   const tunnels = shared ? ownTunnels : otherTunnels;
-  useEffect(() => { if (tunnel && tunnels.data && !tunnels.data.some(item => item.id === tunnel && item.service_mode !== "reverse_proxy")) setTunnel(""); }, [tunnels.data, tunnel]);
+  // 恢复链接时先验证空间、类型及归属。不能等待 effect 清理后再阻止错误请求。
+  const tunnel = canSelect && tunnels.data?.some(item => item.id === requested && item.service_mode !== "reverse_proxy") ? requested : "";
+  const resolving = Boolean(canSelect && requested && !tunnels.data);
+  useEffect(() => { if (!resolving && requested !== tunnel) setTunnel(""); }, [requested, resolving, tunnel]);
   useEffect(() => {
     const url = new URL(location.href);
+    if (resolving) return;
     if (tunnel) url.searchParams.set("eye_tunnel", tunnel); else url.searchParams.delete("eye_tunnel");
     history.replaceState(history.state, "", url);
-  }, [tunnel]);
+  }, [tunnel, resolving]);
   const query = new URLSearchParams();
   if (user) query.set("user_id", user.id);
   if (tunnel) query.set("tunnel_id", tunnel);
   return <>
     {canSelect && <><p className="traffic-scope-label">统计隧道 · {tunnel ? tunnels.data?.find(item => item.id === tunnel)?.name : "全部隧道"}</p><Notice error={tunnels.error} updatedAt={tunnels.updatedAt} onRetry={() => void tunnels.reload()} /></>}
     <div id={filterId} hidden={!filtersOpen}>{canSelect && <label className="traffic-tunnel-filter">统计隧道<select aria-label="统计隧道" value={tunnel} onChange={event => setTunnel(event.target.value)}><option value="">全部隧道</option>{tunnels.data?.filter(item => item.service_mode !== "reverse_proxy").map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}</div>
-    <TrafficEye key={`eye:${tunnel}`} active={active} base={admin ? "/api/v1/admin/traffic" : "/api/v1/traffic"} query={query.toString()} />
-    <div className="panel home-legacy-traffic"><TrafficReadings key={`${tunnel}:${range}`} active={active} base={admin ? "/api/v1/admin/traffic" : "/api/v1/traffic"} query={query.toString()} range={range} rangeControl={rangeControl} /></div>
+    {!resolving && view === "eye" && <Suspense fallback={<Loading />}><TrafficEye mode={mode} onMode={value => { setMode(value); setTunnel(""); }} key={`eye:${tunnel}`} active={active} base={admin ? "/api/v1/admin/traffic" : "/api/v1/traffic"} query={query.toString()} /></Suspense>}
+    {!resolving && view !== "eye" && <div className="panel home-legacy-traffic"><TrafficReadings key={`${tunnel}:${range}`} active={active} base={admin ? "/api/v1/admin/traffic" : "/api/v1/traffic"} query={query.toString()} range={range} rangeControl={rangeControl} /></div>}
+    {view === "overview" && <p className="helper traffic-help">速率趋势仅统计穿透流量，不含反向代理。反代请求请查看流量天眼。</p>}
   </>;
 }
 
@@ -272,11 +176,18 @@ export function HomePage({ active, auth, managed }: { active: boolean; auth: Aut
   const navigation = useContext(PageNavigationContext);
   const topHeader = Boolean(navigation && (navigation.standalone || !navigation.desktop));
   const visible = useVisible(active);
+  const [view, setView] = useState(initialView);
+  function changeView(next: View) {
+    setView(next);
+    const url = new URL(location.href);
+    url.searchParams.set("home_view", next);
+    history.replaceState(history.state, "", url);
+  }
   const api = useApi();
   const workspace = useContext(WorkspaceContext);
-  const tunnels = useResource(() => api<Tunnel[]>("/api/v1/tunnels"), visible);
-  const devices = useResource(() => api<Device[]>("/api/v1/devices"), visible);
-  const domains = useResource(() => api<Domain[]>("/api/v1/public-domains"), visible);
+  const tunnels = useResource(signal => api<Tunnel[]>("/api/v1/tunnels", { signal }), visible, 15000);
+  const devices = useResource(signal => api<Device[]>("/api/v1/devices", { signal }), visible, 15000);
+  const domains = useResource(signal => api<Domain[]>("/api/v1/public-domains", { signal }), visible, 15000);
   useResourceDeletions(routes => {
     tunnels.setData(previous => previous?.filter(item => !routes.includes(`#/services/${encodeURIComponent(item.id)}`)) ?? null);
     devices.setData(previous => previous?.filter(item => !routes.includes(`#/agents/${encodeURIComponent(item.id)}`)) ?? null);
@@ -288,16 +199,22 @@ export function HomePage({ active, auth, managed }: { active: boolean; auth: Aut
   return <div className="home-page">
     <PageHeader title="首页" topContent={<span className="home-workspace" title={spaceLabel}>{spaceLabel}</span>} />
     {!topHeader && <p className="home-workspace">{spaceLabel}</p>}
-    <div className="home-summaries home-resource-links" style={{ order: 2 }}>
+    <div className="home-views" role="group" aria-label="首页视图">
+      {(Object.keys(views) as View[]).map(key => <button key={key} aria-pressed={view === key} onClick={() => changeView(key)}>{views[key]}</button>)}
+    </div>
+    {view === "overview" && <div className="home-summaries home-resource-links">
       <a className="panel" href="#/services"><span>服务</span><strong>{tunnels.data?.length ?? "—"}</strong><small>{tunnels.data ? `穿透运行 ${tunnels.data.filter(item => item.service_mode !== "reverse_proxy" && item.enabled && item.apply_status === "ready").length} · 反代生效 ${tunnels.data.filter(item => item.service_mode === "reverse_proxy" && item.enabled && item.apply_status === "ready").length}` : "正在加载"}</small></a>
       <a className="panel" href="#/agents"><span>设备</span><strong>{devices.data ? `${devices.data.filter(item => item.status === "online").length} / ${devices.data.length}` : "—"}</strong><small>在线 / 总数</small></a>
       <a className="panel" href="#/domains"><span>域名</span><strong>{domains.data?.length ?? "—"}</strong><small>{domains.data ? `${items.filter(item => item.id.startsWith("d-")).length} 个需关注` : "总数"}</small></a>
-    </div>
+    </div>}
     <Notice error={tunnels.error} updatedAt={tunnels.updatedAt} onRetry={() => void tunnels.reload()} /><Notice error={devices.error} updatedAt={devices.updatedAt} onRetry={() => void devices.reload()} /><Notice error={domains.error} updatedAt={domains.updatedAt} onRetry={() => void domains.reload()} />
-    {complete && !tunnels.data!.length ? <div className="panel home-onboarding"><div><strong>创建第一个服务</strong><p>内网穿透需要设备；反向代理可直接使用自己的已审批节点或管理员授权的节点。网页访问需先配置域名。</p></div><a className="primary-button" href="#/services">创建服务</a></div> : null}
-    <div className="home-overview">
-      <TrafficPanel key={workspace ?? "own"} active={visible} auth={auth} managed={managed} ownTunnels={tunnels} />
-      <AttentionPanel items={items} complete={complete} spaceLabel={spaceLabel} />
+    {view === "overview" && complete && !!tunnels.data!.length && <nav className="home-shortcuts" aria-label="快捷操作">
+      <a href="#/services">管理服务</a><a href="#/agents">接入设备</a><a href="#/domains">配置域名</a>
+    </nav>}
+    {view === "overview" && complete && !tunnels.data!.length ? <div className="panel home-onboarding"><div><strong>创建第一个服务</strong><p>内网穿透需要设备；反向代理可直接使用自己的已审批节点或管理员授权的节点。网页访问需先配置域名。</p></div><a className="primary-button" href="#/services">创建服务</a></div> : null}
+    <div className={view === "overview" ? "home-overview" : "home-analysis"}>
+      {view === "overview" && <AttentionPanel items={items} complete={complete} spaceLabel={spaceLabel} />}
+      <TrafficPanel view={view} key={workspace ?? "own"} active={visible} auth={auth} managed={managed} ownTunnels={tunnels} />
     </div>
   </div>;
 }

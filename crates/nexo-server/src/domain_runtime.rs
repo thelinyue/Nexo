@@ -170,6 +170,7 @@ fn specifications(
     upstreams: &HashMap<String, String>,
     agent_public_ipv4s: &HashMap<String, Ipv4Addr>,
 ) -> Result<Vec<DomainSpec>> {
+    let failover = crate::server_settings::direct_probe(state).failover;
     let connection = state
         .db
         .lock()
@@ -213,7 +214,7 @@ fn specifications(
             })
             .transpose()?;
         domain.token_reference = path.map(|path| format!("{{file.{}}}", path.display()));
-        let mut services = connection.prepare("SELECT id,hostname,protocol,device_id,lan_redirect_enabled,local_address,local_port,origin_protocol,service_mode,http_redirect_enabled,https_port,apply_revision FROM tunnels WHERE public_domain_id=?1 AND tenant_id=?2 AND enabled=1 AND deleted_at IS NULL AND protocol IN ('http','https') AND EXISTS(SELECT 1 FROM authorized_service_nodes sn WHERE sn.service_id=tunnels.id AND sn.node_id='local')")?;
+        let mut services = connection.prepare("SELECT id,hostname,protocol,device_id,lan_redirect_enabled,local_address,local_port,origin_protocol,service_mode,http_redirect_enabled,https_port,apply_revision,ipv6_direct_enabled FROM tunnels WHERE public_domain_id=?1 AND tenant_id=?2 AND enabled=1 AND deleted_at IS NULL AND protocol IN ('http','https') AND EXISTS(SELECT 1 FROM authorized_service_nodes sn WHERE sn.service_id=tunnels.id AND sn.node_id='local')")?;
         let mut rows = services.query(params![domain.id, domain.tenant_id])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
@@ -246,7 +247,10 @@ fn specifications(
             };
             domain.services.push(WebService {
                 relay: None,
-                relay_probe_revision: if !direct && crate::nodes::dns::managed(&connection, &id)? {
+                relay_probe_revision: if !direct
+                    && (crate::nodes::dns::managed(&connection, &id)?
+                        || (failover && row.get::<_, bool>(12)?))
+                {
                     Some(row.get(11)?)
                 } else {
                     None
@@ -554,9 +558,9 @@ fn available_ports(
     (available, errors)
 }
 
-pub(crate) async fn reconcile(state: &AppState) -> Result<()> {
+pub(crate) async fn reconcile(state: &AppState) -> Result<bool> {
     let _guard = state.domain_runtime.reconcile_lock.lock().await;
-    reconcile_locked(state).await.map(|_| ())
+    reconcile_locked(state).await
 }
 
 /// 调用方必须持有 reconcile_lock；返回 false 表示配置或专属凭据仍待下一轮清理。
@@ -1508,9 +1512,13 @@ mod tests {
             !reconcile_locked(&state).await.unwrap(),
             "读取失败不得清理凭据"
         );
+        assert!(
+            crate::reverse_proxy::sync_pending(&state, false).await,
+            "Caddy 回读失败不能被当作同步完成"
+        );
         failed.store(false, Ordering::SeqCst);
         *current.lock().await = json!({});
-        assert!(reconcile_locked(&state).await.unwrap());
+        assert!(!crate::reverse_proxy::sync_pending(&state, false).await);
         assert_eq!(loads.load(Ordering::SeqCst), 2, "外部配置丢失后重新加载");
         server.abort();
         let _ = server.await;
@@ -2178,18 +2186,25 @@ mod tests {
         );
         let handlers = &config["apps"]["http"]["servers"]["https"]["routes"][2]["handle"];
         let routes = &handlers[1]["routes"];
-        assert_eq!(routes[0]["handle"][0]["handler"], "encode");
+        let range = &routes[0]["handle"][0];
+        assert_eq!(range["handler"], "reverse_proxy");
+        assert!(range["load_balancing"].is_null());
+        assert_eq!(range["transport"]["compression"], false);
+        assert_eq!(routes[1]["handle"][0]["handler"], "encode");
         assert_eq!(
-            routes[0]["handle"][1]["transport"]["max_conns_per_host"],
+            routes[1]["handle"][1]["transport"]["max_conns_per_host"],
             32
         );
         assert_eq!(
-            routes[1]["handle"][0]["stream_close_delay"],
+            routes[2]["handle"][0]["stream_close_delay"],
             300_000_000_000_u64
         );
-        assert!(routes[1]["handle"][0]["transport"].is_null());
-        assert_eq!(routes[0]["handle"][1]["load_balancing"]["retries"], 2);
-        assert!(routes[1]["handle"][0]["load_balancing"].is_null());
+        assert_eq!(
+            routes[2]["handle"][0]["transport"]["keep_alive"]["idle_timeout"],
+            "30s"
+        );
+        assert_eq!(routes[1]["handle"][1]["load_balancing"]["retries"], 2);
+        assert!(routes[2]["handle"][0]["load_balancing"].is_null());
         assert!(config["apps"]["http"]["servers"]["https"]["protocols"].is_null());
     }
 

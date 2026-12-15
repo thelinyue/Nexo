@@ -21,12 +21,36 @@ pub struct ManagementEntry {
 #[serde(default, deny_unknown_fields)]
 /// 保留旧字段用于安全读取既有配置；managed 区分显式保存的新模式和旧强制入口。
 pub struct Settings {
+    #[serde(skip)]
+    pub direct_probe: Option<DirectProbe>,
     pub public_url: String,
     pub trusted_proxies: Vec<IpAddr>,
     pub public_ips: Vec<IpAddr>,
     pub relay_ipv4: Option<Ipv4Addr>,
     pub management_entry: Option<ManagementEntry>,
     pub managed: bool,
+}
+
+/// 探测与自动撤回必须一起确认。独立表保存覆盖值，旧版管理入口 JSON 仍可读取。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectProbe {
+    pub enabled: bool,
+    pub failover: bool,
+}
+
+pub fn direct_probe(state: &AppState) -> DirectProbe {
+    let defaults = &state.config.direct;
+    match state.security.configuration.read() {
+        Ok(s) => s.direct_probe.unwrap_or(DirectProbe {
+            enabled: defaults.probe_enabled,
+            failover: defaults.probe_enabled && defaults.probe_failover,
+        }),
+        Err(_) => DirectProbe {
+            enabled: false,
+            failover: false,
+        },
+    }
 }
 
 impl Settings {
@@ -83,10 +107,22 @@ pub fn load(db: &Connection) -> anyhow::Result<Settings> {
             r.get(0)
         })
         .optional()?;
-    let settings: Settings = stored
+    let mut settings: Settings = stored
         .map(|value| serde_json::from_str(&value))
         .transpose()?
         .unwrap_or_default();
+    settings.direct_probe = db
+        .query_row(
+            "SELECT enabled,failover FROM direct_probe_settings WHERE id=1",
+            [],
+            |r| {
+                Ok(DirectProbe {
+                    enabled: r.get(0)?,
+                    failover: r.get(1)?,
+                })
+            },
+        )
+        .optional()?;
     settings
         .normalize()
         .map_err(|e| anyhow::anyhow!("服务器设置无效：{}", e.message))
@@ -144,6 +180,7 @@ pub fn ensure_domain_unused(db: &Connection, id: &str) -> Result<(), ApiError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
+    pub direct_probe: Option<DirectProbe>,
     pub management_entry: Option<ManagementEntry>,
     #[serde(default)]
     pub public_ips: Vec<IpAddr>,
@@ -158,6 +195,7 @@ pub struct DomainChoice {
 }
 #[derive(Debug, Serialize)]
 pub struct Response {
+    direct_probe: DirectProbe,
     management_entry: Option<ManagementEntry>,
     public_url: String,
     public_ips: Vec<IpAddr>,
@@ -219,6 +257,7 @@ fn response(state: &AppState, tenant: &str) -> Result<Response, ApiError> {
         }
     }
     Ok(Response {
+        direct_probe: direct_probe(state),
         relay_ipv4: relay_ipv4(state)?,
         management_entry: settings.management_entry,
         public_url: settings.public_url,
@@ -270,6 +309,9 @@ pub async fn update(
             "设置格式不正确；公网 IP 必须是 IPv4/IPv6 地址列表",
         )
     })?;
+    if input.direct_probe.is_some_and(|p| p.failover && !p.enabled) {
+        return Err(bad_input("请先开启 IPv6 公网探测"));
+    }
     let _dns_guard = state.tunnel_runtime.direct.dns_lock.lock().await;
     let _guard = state.domain_runtime.reconcile_lock.lock().await;
     // DNS 操作可能等待网络响应；取得写锁后重新核对会话和管理员权限。
@@ -284,6 +326,7 @@ pub async fn update(
         let db = state.db.lock().map_err(db_error)?;
         let tx = db.unchecked_transaction().map_err(db_error)?;
         let mut settings = Settings {
+            direct_probe: input.direct_probe.or(current.direct_probe),
             managed: true,
             relay_ipv4: match input.relay_ipv4.as_deref().map(str::trim) {
                 None => current.relay_ipv4,
@@ -332,6 +375,14 @@ pub async fn update(
             settings.trusted_proxies = vec![upstream(state.config.http_addr).ip()];
         }
         let settings = settings.normalize()?;
+        if let Some(probe) = input
+            .direct_probe
+            .filter(|p| Some(*p) != current.direct_probe)
+        {
+            tx.execute("INSERT INTO direct_probe_settings VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,failover=excluded.failover",params![probe.enabled,probe.failover]).map_err(db_error)?;
+            // 不继承仅用于诊断的失败次数，启用回退后重新累计。
+            tx.execute("UPDATE direct_services SET probe_status='unverified',probe_error=NULL,probe_streak=0,probe_fallback=0,probed_at=NULL",[]).map_err(db_error)?;
+        }
         if effective_relay_ipv4(&settings, state.config.direct.relay_ipv4)
             != effective_relay_ipv4(&current, state.config.direct.relay_ipv4)
         {

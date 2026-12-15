@@ -22,7 +22,7 @@ test("旧域名缺少 DNS 凭据时首页给出配置入口，不读取访问解
 
 test("管理员单用户重置可取消、失败可重试且保留趋势", async ({ page }, info) => {
   const state = await installApiMocks(page);
-  await page.goto("/");
+  await page.goto("/?home_view=usage");
   await page.getByRole("button", { name: "流量筛选", exact: true }).click();
   await page.getByLabel("统计用户", { exact: true }).selectOption("alice");
   await expect(page.locator(".traffic-usage strong")).toHaveText(["2 KiB", "20 KiB", "200 KiB"]);
@@ -64,7 +64,7 @@ test("用量切换用户隔离迟到结果，采集不完整明确提示", async
     const period = { start: 100, total: { to_origin: 99999999, to_public: 0 }, partial: true };
     await route.fulfill({ json: { timezone: "Asia/Shanghai", sampled_at: 1000, started_at: 500, reset_at: null, reset_users: 0, today: period, week: period, month: period } });
   });
-  await page.goto("/");
+  await page.goto("/?home_view=usage");
   await page.getByRole("button", { name: "流量筛选", exact: true }).click();
   const requested = page.waitForRequest("**/api/v1/admin/traffic/usage?user_id=alice");
   await page.getByLabel("统计用户", { exact: true }).selectOption("alice");
@@ -89,7 +89,7 @@ test("首页概览、管理员用户与隧道筛选、时间图表和手机导�
   await expect(panel.getByLabel("统计用户", { exact: true })).toHaveValue("");
   await expect(panel.getByLabel("统计隧道")).toHaveCount(0);
   await expect(panel.getByRole("img", {name:"双向速率趋势，点按图表或使用键盘选择时间点", exact:true})).toBeVisible();
-  await expect(panel.locator(".traffic-usage strong")).toHaveText(["2 KiB", "20 KiB", "200 KiB"]);
+  await expect(panel.locator(".traffic-usage")).toHaveCount(0);
   await expect(panel.getByRole("button", { name: "重置统计", exact: true })).toHaveCount(0);
   await expect(page.locator(".home-summaries")).toContainText("穿透运行 1 · 反代生效 0");
   await expect(page.getByRole("region", { name: "当前空间待处理" })).toContainText("备用设备");
@@ -102,8 +102,9 @@ test("首页概览、管理员用户与隧道筛选、时间图表和手机导�
   await panel.getByRole("button", { name: "7 天", exact: true }).click();
   await expect.poll(() => queries.some(url => url.searchParams.get("range") === "7d" && url.searchParams.get("tunnel_id") === "t-1")).toBeTruthy();
   await expect(panel.getByRole("slider", {name:"查看流量时间点", exact:true})).toHaveAttribute("max", "167");
-  expect(queries.filter(url => url.pathname.endsWith("/usage")).every(url => !url.searchParams.has("tunnel_id") && !url.searchParams.has("range"))).toBeTruthy();
+  await page.getByRole("button", { name: "用量与额度", exact: true }).click();
   await expect(panel.locator(".traffic-usage strong")).toHaveText(["2 KiB", "20 KiB", "200 KiB"]);
+  expect(queries.filter(url => url.pathname.endsWith("/usage")).every(url => !url.searchParams.has("tunnel_id") && !url.searchParams.has("range"))).toBeTruthy();
   await panel.getByRole("slider", {name:"查看流量时间点", exact:true}).focus(); await panel.getByRole("slider", {name:"查看流量时间点", exact:true}).press("Home");
   await expect(panel.getByRole("slider", {name:"查看流量时间点", exact:true})).toHaveValue("0");
   await panel.getByLabel("统计用户", { exact: true }).selectOption("");
@@ -123,7 +124,7 @@ test("普通用户只请求个人统计，未知数据不显示零，刷新失�
   state.failures.set("GET /api/v1/traffic/realtime", "统计暂不可用");
   state.failures.set("GET /api/v1/traffic/history", "历史暂不可用");
   state.failures.set("GET /api/v1/traffic/usage", "用量暂不可用");
-  await page.goto("/");
+  await page.goto("/?home_view=usage");
   await page.getByRole("button", { name: "流量筛选", exact: true }).click();
   await expect(page.getByLabel("统计用户", { exact: true })).toHaveCount(0);
   await expect(page.getByLabel("统计隧道")).toBeVisible();

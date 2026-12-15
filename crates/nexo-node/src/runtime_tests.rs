@@ -60,7 +60,6 @@ pub(super) async fn attach_meter(
     let (sender, mut requests) = mpsc::channel::<Access>(32);
     let (reports, mut usage) = mpsc::unbounded_channel();
     *runtime.access.lock().await = Some(sender);
-    *runtime.usage.lock().await = Some(reports);
     let controller = meter.clone();
     let service = service.clone();
     let snapshot = runtime.snapshot.clone();
@@ -91,7 +90,7 @@ pub(super) async fn attach_meter(
                         }
                         _ => wire::Response::Access { request_id: 0, status: 403, headers: vec![], body: "测试拒绝访问".into() },
                     };
-                    let _ = call.reply.send(reply);
+                    budget::deliver(Some(call.reply),reply,&reports);
                 }
                 Some(wire::Request::Usage { grant_id, to_origin, to_public, finished }) = usage.recv() => {
                     let mut meter = controller.lock().unwrap();
@@ -163,7 +162,6 @@ async fn mtls_scenario(metered: bool) {
             connections: Default::default(),
             health: Default::default(),
             access: Default::default(),
-            usage: Default::default(),
             configured: AtomicBool::new(false),
             stop: CancellationToken::new(),
             caddy: Default::default(),
@@ -239,6 +237,7 @@ async fn mtls_scenario(metered: bool) {
         assert_eq!(&bytes, b"ping");
         assert_eq!(
             runtime.sessions.lock().await["agent"]
+                .pool
                 .permits
                 .available_permits(),
             nexo_tunnel::FORWARDING_SLOTS - 1,
@@ -320,7 +319,6 @@ async fn proxy_scenario(metered: bool) {
         connections: Default::default(),
         health: Default::default(),
         access: Default::default(),
-        usage: Default::default(),
         configured: AtomicBool::new(false),
         stop: CancellationToken::new(),
         caddy: Default::default(),

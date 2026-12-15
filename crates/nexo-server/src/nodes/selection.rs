@@ -1,5 +1,31 @@
 //! 自动选择依据 Agent 实测 RTT。健康切换优先；延迟优化需有稳定样本、最小改善和驻留时间。
 use super::*;
+
+/// 抖动使用相对上一轮平滑 RTT 的绝对偏差；离线后不沿用过期的低延迟或样本数。
+pub(crate) fn record(
+    db: &Connection,
+    device: &str,
+    node: &str,
+    rtt: u32,
+    now: i64,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO relay_latency(device_id,node_id,rtt_ms,checked_at) VALUES(?1,?2,?3,?4)
+        ON CONFLICT(device_id,node_id) DO UPDATE SET
+        jitter_ms=CASE WHEN checked_at<=?4-45 THEN 0 ELSE (3*jitter_ms+abs(rtt_ms-?3))/4 END,
+        rtt_ms=CASE WHEN checked_at<=?4-45 THEN ?3 ELSE (3*rtt_ms+?3)/4 END,
+        samples=CASE WHEN checked_at<=?4-45 THEN 1 ELSE samples+1 END,checked_at=?4",
+        params![device, node, rtt.clamp(1, 30000), now],
+    )?;
+    Ok(())
+}
+
+/// 只比较健康候选；连接数不是带宽，惩罚封顶，避免大节点仅因连接多而永远落选。
+pub(super) fn score(rtt: u32, jitter: u32, connections: u64, failures: u32) -> u32 {
+    rtt.saturating_add(jitter.min(100))
+        .saturating_add((connections / 16).min(20) as u32)
+        .saturating_add(failures.min(2) * 15)
+}
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub id: String,
@@ -37,7 +63,7 @@ pub fn choose<'a>(
             && best_rtt.saturating_add(10) <= current_rtt
             && u64::from(best_rtt) * 100 <= u64::from(current_rtt) * 80
         {
-            return Some((best, "设备延迟持续改善，切换低延迟节点"));
+            return Some((best, "延迟、抖动和负载综合评分持续改善"));
         }
     } else if best.latency.is_some()
         && active.latency.is_none()
@@ -99,7 +125,13 @@ pub fn select(state: &AppState, id: &str, candidates: Vec<Candidate>) -> Result<
             "DELETE FROM relay_selection_pending WHERE service_id=?1",
             [id],
         )?;
-        db.execute("INSERT INTO relay_selection VALUES(?1,?2,?3,?4) ON CONFLICT(service_id) DO UPDATE SET selected_at=CASE WHEN node_id!=excluded.node_id THEN excluded.selected_at ELSE selected_at END,node_id=excluded.node_id,reason=excluded.reason",params![id,node.id,unix_now(),reason])?;
+        // 后续协调仍选中同一节点时保留上次切换原因及时间。
+        let reason = if current.is_none() && mode == "latency" {
+            "首次选择健康入口"
+        } else {
+            reason
+        };
+        db.execute("INSERT INTO relay_selection VALUES(?1,?2,?3,?4) ON CONFLICT(service_id) DO UPDATE SET selected_at=excluded.selected_at,node_id=excluded.node_id,reason=excluded.reason WHERE node_id!=excluded.node_id",params![id,node.id,unix_now(),reason])?;
         return Ok(vec![node.clone()]);
     }
     Ok(vec![])
@@ -194,6 +226,36 @@ mod tests {
             "a",
             "当前节点故障必须立即选择健康备用，不能等待优化驻留期"
         );
+    }
+
+    #[test]
+    fn quality_prefers_stable_routes_and_expires_old_samples() {
+        let (state, _) = crate::tests::domain_fixture();
+        let db = state.db.lock().unwrap();
+        db.execute("INSERT INTO devices(id,tenant_id,name,created_at,updated_at) VALUES('agent','default','NAS',0,0)",[]).unwrap();
+        for (at, ms) in [(1, 10), (11, 110), (21, 10)] {
+            record(&db, "agent", "local", ms, at).unwrap();
+        }
+        let sample = || {
+            db.query_row(
+                "SELECT rtt_ms,jitter_ms,samples FROM relay_latency",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, u32>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let (rtt, jitter, n) = sample();
+        assert_eq!(n, 3);
+        assert!(score(rtt, jitter, 0, 0) > score(40, 0, 0, 0));
+        assert_eq!(score(10, 0, u64::MAX, 0), 30);
+        record(&db, "agent", "local", 20, 80).unwrap();
+        assert_eq!(sample(), (20, 0, 1));
     }
 
     #[test]

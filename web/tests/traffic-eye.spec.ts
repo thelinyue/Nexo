@@ -1,10 +1,37 @@
 import { expect, test } from "@playwright/test";
 import { installApiMocks } from "./api-mocks";
 
+test("概览按需进入天眼，反代与传输协议清理冲突参数", { tag: "@mobile" }, async ({ page }) => {
+  await installApiMocks(page);
+  const requests: URLSearchParams[] = [];
+  page.on("request", req => { if (req.url().includes("/analytics/")) requests.push(new URL(req.url()).searchParams); });
+  await page.goto("/");
+  await expect(page.locator(".home-attention")).toContainText("备用设备");
+  const y = await page.locator(".home-attention").evaluate(el => el.getBoundingClientRect().top);
+  console.log(`${page.viewportSize()?.width} 待处理 y=${y}`);
+  expect(y).toBeLessThan(page.viewportSize()!.height - 100);
+  expect(requests).toHaveLength(0);
+  await page.getByRole("button", { name: "流量天眼", exact: true }).click();
+  await page.getByRole("button", { name: "流量筛选" }).click();
+  await page.getByLabel("统计用户", { exact:true }).selectOption("alice");
+  await page.getByLabel("统计隧道", { exact:true }).selectOption("t-1");
+  await expect.poll(() => requests.some(p => p.get("tunnel_id") === "t-1")).toBeTruthy();
+  await page.getByRole("button", { name:"5xx", exact:true }).click();
+  await page.getByLabel("统计协议", { exact:true }).selectOption("tcp");
+  await expect.poll(() => requests.some(p => p.get("protocol") === "tcp")).toBeTruthy();
+  expect(requests.some(p => p.get("protocol") === "tcp" && p.has("status_class"))).toBeFalsy();
+  await page.getByLabel("统计服务类型", { exact:true }).selectOption("reverse_proxy");
+  await expect.poll(() => requests.some(p => p.get("mode") === "reverse_proxy")).toBeTruthy();
+  await expect(page).not.toHaveURL(/eye_tunnel|eye_protocol|eye_status/);
+  await page.goto("/?eye_mode=reverse_proxy&eye_user=alice&eye_tunnel=t-1&eye_protocol=udp#/home");
+  await expect(page.locator(".eye-kpis")).toContainText("742");
+  expect(requests.filter(p => p.get("mode") === "reverse_proxy").every(p => !p.has("tunnel_id") && !p.has("protocol"))).toBeTruthy();
+});
+
 test("首页呈现完整天眼布局并可打开单服务统计与会话明细", async ({ page }, info) => {
   await installApiMocks(page);
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
-  await page.goto("/");
+  await page.goto("/?home_view=eye");
   await expect(page.locator(".eye-kpis").first().locator(".eye-kpi")).toHaveCount(5);
   await expect(page.locator(".eye-kpis").first()).toContainText("742");
   if (page.viewportSize()!.width <= 600) {
@@ -37,7 +64,7 @@ test("首页呈现完整天眼布局并可打开单服务统计与会话明细",
 
 test("按 TCP 筛选时地域卡显示会话计数", async ({ page }) => {
   await installApiMocks(page);
-  await page.goto("/");
+  await page.goto("/?home_view=eye");
   await page.getByLabel("统计协议", { exact: true }).selectOption("tcp");
   const geography = page.getByRole("region", { name:"来源国家 / 地区", exact: true });
   await expect(geography.getByRole("heading", { name:"TCP 会话数", exact: true })).toBeVisible();
@@ -46,7 +73,7 @@ test("按 TCP 筛选时地域卡显示会话计数", async ({ page }) => {
 });
 
 test("协议、服务类型、时间范围可刷新恢复，筛选请求与明细同步", async ({ page }) => {
-  await installApiMocks(page); await page.goto("/");
+  await installApiMocks(page); await page.goto("/?home_view=eye");
   await page.getByLabel("统计协议",{exact:true}).selectOption("websocket");
   await page.getByLabel("统计服务类型",{exact:true}).selectOption("reverse_proxy");
   await page.getByRole("group", {name:"请求状态筛选",exact:true}).getByRole("button",{name:"5xx",exact:true}).click();
@@ -61,7 +88,7 @@ test("协议、服务类型、时间范围可刷新恢复，筛选请求与明�
 
 test("天眼接口失败、恢复和键盘读数保持明确", async ({ page }) => {
   const state=await installApiMocks(page);state.failures.set("GET /api/v1/admin/traffic/analytics/summary","采集暂不可用");
-  await page.goto("/"); await expect(page.locator(".eye-dashboard").getByText("采集暂不可用",{exact:false}).first()).toBeVisible();
+  await page.goto("/?home_view=eye"); await expect(page.locator(".eye-dashboard").getByText("采集暂不可用",{exact:false}).first()).toBeVisible();
   await expect(page.locator(".eye-kpis").first()).toContainText("—");
   state.failures.clear(); await page.locator(".eye-dashboard").getByRole("button",{name:"重试",exact:true}).first().click();
   await expect(page.locator(".eye-kpis").first()).toContainText("742");
@@ -80,7 +107,7 @@ for (const sessions of [false, true]) {
         next_cursor: index < 3 ? String(index + 1) : null, retention_days: 7,
       } });
     });
-    await page.goto("/");
+    await page.goto("/?home_view=eye");
     if (sessions) await page.locator(".eye-session-details summary").click();
     const stream = page.getByRole("region", { name: sessions ? "会话明细" : "实时请求流", exact: true });
     await stream.scrollIntoViewIfNeeded();
@@ -108,7 +135,7 @@ test("实时吞吐单独失败时显示错误并支持重试", async ({ page }) 
     }
     return route.fallback();
   });
-  await page.goto("/");
+  await page.goto("/?home_view=eye");
   await expect(page.locator(".eye-kpis").first()).toContainText("742");
   const throughput = page.locator(".eye-throughput").first();
   await expect(throughput).toContainText("实时采集暂不可用");
@@ -125,7 +152,7 @@ test("没有请求的延迟采样点不显示为零毫秒", async ({ page }) => 
     const totals = { requests: 0, errors: 0, sessions: 0, duration_ms: 0, session_ms: 0, to_origin: 0, to_public: 0, peak: 0 };
     await route.fulfill({ json: { sampled_at: now, started_at: now - 86400, uptime: 86400, status: "ready", start: now - 60, end: now, step: 60, partial: false, dropped: 0, geo_available: false, totals, qps: 0, active: 0, uv_daily_sum: 0, p50_ms: null, p95_ms: null, series: [{ at: now - 60, covered: true, partial: false, totals, p50_ms: null, p95_ms: null }], services: [], protocols: {}, breakdowns: {} } });
   });
-  await page.goto("/");
+  await page.goto("/?home_view=eye");
   const slider = page.getByRole("slider", { name: "查看p50 上界趋势时间点", exact: true });
   await slider.focus();
   // 单点范围不能移动，点选图表也应提供相同的缺失值语义。
@@ -136,7 +163,7 @@ test("没有请求的延迟采样点不显示为零毫秒", async ({ page }) => 
 test("天眼在小屏与放大文字下保留触控热区且不溢出", { tag: "@mobile" }, async ({ page }) => {
   await installApiMocks(page);
   await page.setViewportSize({ width: 320, height: 568 });
-  await page.goto("/");
+  await page.goto("/?home_view=eye");
   await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
   await expect(page.locator(".eye-kpis").first()).toContainText("742");
   const trend = page.locator(".eye-secondary-grid .eye-trend").first();

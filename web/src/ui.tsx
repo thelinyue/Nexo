@@ -7,7 +7,7 @@ import { PageNavigationContext, rootRoutes } from "./navigation";
 export type Auth = { initialized: boolean; authenticated: boolean; user_id?: string; username?: string; role?: "system_admin" | "tenant"; workspace_id?: string; csrf_token?: string | null; local_http_warning?: boolean };
 export type NodeServiceStatus = { node_id: string; node_name?: string; healthy: boolean; checked_at?: number | null; error?: string | null; public_probe?: { kind: "tcp" | "http" | "https"; healthy: boolean; checked_at?: number | null; error?: string | null } };
 export type NodeEntry = { entries: { ipv4: string; node_id: string | null; node_name: string | null }[]; sync_status: "synced" | "pending" | "failed" | "disabled" | "unmanaged"; synced_at: number | null };
-export type Tunnel = { node_entry?: NodeEntry | null; node_group_id?: string | null; node_ids?: string[]; node_statuses?: NodeServiceStatus[]; distribution_mode?: string; preferred_node_id?: string | null; node_selection?: { node_id: string; reason: string } | null; icon_id?: string | null; ipv6_direct_enabled?: boolean; compression_enabled?: boolean; direct_status?: { status: string; address?: string; error?: string; dns_error?: string; certificate_error?: string; certificate_expires_at?: number; public_reachability?: string; probe_error?: string }; https_port?: number; http_redirect_enabled?: boolean; protocol_statuses?: Record<string, { status: string; error_message?: string | null }>; access_mode?: "public" | "password"; service_mode?: "tunnel" | "reverse_proxy"; id: string; name: string; protocol: string; origin_protocol?: "http" | "https" | null; origin_tls_verification?: "system" | "custom_ca" | "insecure_skip_verify"; origin_ca_pem?: string | null; local_address: string; local_port: number; public_port?: number | null; public_address?: string | null; device_id?: string | null; device_name?: string | null; hostname?: string | null; enabled: boolean; apply_status: string; apply_error?: string | null; public_domain?: string | null; lan_redirect_enabled: boolean };
+export type Tunnel = { sync_pending?: boolean; node_entry?: NodeEntry | null; node_group_id?: string | null; node_ids?: string[]; node_statuses?: NodeServiceStatus[]; distribution_mode?: string; preferred_node_id?: string | null; node_selection?: { node_id: string; reason: string } | null; icon_id?: string | null; ipv6_direct_enabled?: boolean; compression_enabled?: boolean; direct_status?: { status: string; address?: string; error?: string; dns_error?: string; certificate_error?: string; certificate_expires_at?: number; public_reachability?: string; probe_error?: string }; https_port?: number; http_redirect_enabled?: boolean; protocol_statuses?: Record<string, { status: string; error_message?: string | null }>; access_mode?: "public" | "password"; service_mode?: "tunnel" | "reverse_proxy"; id: string; name: string; protocol: string; origin_protocol?: "http" | "https" | null; origin_tls_verification?: "system" | "custom_ca" | "insecure_skip_verify"; origin_ca_pem?: string | null; local_address: string; local_port: number; public_port?: number | null; public_address?: string | null; device_id?: string | null; device_name?: string | null; hostname?: string | null; enabled: boolean; apply_status: string; apply_error?: string | null; public_domain?: string | null; lan_redirect_enabled: boolean };
 export type IdentityCertificate = { status: string; expires_at: number | null; renew_after: number | null; error: string | null; next_retry_at: number | null };
 export type TransportIdentity = { server: IdentityCertificate; ca_expires_at: number | null; ca_needs_attention: boolean };
 export type Device = { id: string; name: string; status: string; os?: string | null; architecture?: string | null; agent_version?: string | null; tunnel_count: number; enrolled_at?: number | null; last_seen_at?: number | null; certificate?: IdentityCertificate };
@@ -32,18 +32,33 @@ export async function request<T>(path: string, options: RequestInit = {}, csrf?:
   headers.set("content-type", "application/json");
   if (csrf && options.method && options.method !== "GET") headers.set("x-nexo-csrf", csrf);
   const writing = !["GET", "HEAD"].includes((options.method ?? "GET").toUpperCase());
+  const controller = new AbortController();
+  const cancel = () => controller.abort(options.signal?.reason);
+  if (options.signal?.aborted) cancel();
+  else options.signal?.addEventListener("abort", cancel, { once: true });
+  // 超时覆盖响应体读取。写入即使断线也可能已提交，只允许用户核对后再操作。
+  const timeout = window.setTimeout(() => controller.abort(new DOMException("请求超时", "TimeoutError")), writing ? 45000 : 15000);
   if (writing) { pendingWrites++; window.dispatchEvent(new Event("nexo:writes-changed")); }
   try {
     let response: Response;
-    try { response = await fetch(path, { ...options, headers, credentials: "same-origin" }); }
-    catch { throw new Error("无法连接 Nexo，请检查网络后重试"); }
-    const body = await response.json().catch(() => null);
+    let body;
+    try {
+      response = await fetch(path, { ...options, headers, signal: controller.signal, credentials: "same-origin" });
+      const text = await response.text();
+      body = text ? JSON.parse(text) : null;
+    } catch (error) {
+      if (options.signal?.aborted) throw options.signal.reason ?? error;
+      const reason = controller.signal.aborted ? "请求超时" : "无法连接 Nexo";
+      throw new Error(writing ? `${reason}，操作结果未知，请先刷新核对，避免重复提交` : `${reason}，请检查网络后重试`);
+    }
     if (response.status === 401 && (body?.code === "session_expired" || !path.startsWith("/api/v1/auth/")) && !sessionExpired) {
       sessionExpired = true; window.dispatchEvent(new Event("nexo:session-expired"));
     }
     if (!response.ok) throw new Error(body?.error ?? "请求失败，请稍后重试");
     return body as T;
   } finally {
+    window.clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", cancel);
     if (writing) { pendingWrites--; window.dispatchEvent(new Event("nexo:writes-changed")); }
   }
 }
@@ -225,8 +240,9 @@ export function Confirm({ title, description, label, onClose, onConfirm, tone = 
 }
 
 /** 前台每 5 秒更新，编辑/后台/登录过期时暂停；只读详情可显式允许弹层内更新，回到页面或网络恢复立即检查。 */
-export function useResource<T>(load: () => Promise<T>, active: boolean, poll: boolean | number = true, pollInDialog = false, initialData?: T) {
+export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, active: boolean, poll: boolean | number = true, pollInDialog = false, initialData?: T) {
   const loader = useRef(load); loader.current = load;
+  const pending = useRef<AbortController | null>(null);
   const sequence = useRef(0); const inFlight = useRef(0);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const [data, updateData] = useState<T | null>(initialData ?? null); const [busy, setBusy] = useState(false); const [error, setError] = useState<string | null>(null);
@@ -234,12 +250,13 @@ export function useResource<T>(load: () => Promise<T>, active: boolean, poll: bo
     if (sessionExpired || inFlight.current) return;
     const seq = ++sequence.current; inFlight.current = seq;
     if (!silent) setBusy(true);
-    try { const value = await loader.current(); if (seq === sequence.current) { updateData(value); setUpdatedAt(Date.now() / 1000); setError(null); } }
+    const controller = new AbortController(); pending.current = controller;
+    try { const value = await loader.current(controller.signal); if (seq === sequence.current) { updateData(value); setUpdatedAt(Date.now() / 1000); setError(null); } }
     catch (e) { if (seq === sequence.current) setError(errorText(e)); }
-    finally { if (seq === sequence.current) { inFlight.current = 0; setBusy(false); } }
+    finally { if (seq === sequence.current) { pending.current = null; inFlight.current = 0; setBusy(false); } }
   }
   function setData(value: T | null | ((previous: T | null) => T | null)) {
-    sequence.current++; inFlight.current = 0; setBusy(false); updateData(value);
+    sequence.current++; pending.current?.abort(); inFlight.current = 0; setBusy(false); updateData(value);
   }
   useEffect(() => {
     if (!active) return;
@@ -250,7 +267,7 @@ export function useResource<T>(load: () => Promise<T>, active: boolean, poll: bo
     window.addEventListener("focus", refresh); window.addEventListener("online", refresh);
     document.addEventListener("visibilitychange", refresh); window.addEventListener("nexo:authenticated", restored);
     return () => {
-      sequence.current++; inFlight.current = 0; window.clearInterval(timer);
+      sequence.current++; pending.current?.abort(); inFlight.current = 0; window.clearInterval(timer);
       window.removeEventListener("focus", refresh); window.removeEventListener("online", refresh);
       document.removeEventListener("visibilitychange", refresh); window.removeEventListener("nexo:authenticated", restored);
     };

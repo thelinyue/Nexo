@@ -1,5 +1,6 @@
 //! mTLS 控制连接与 Yamux 数据面。公网端口/本机 Web 入口只打开已分配的服务，
 //! 每次开流再次校验设备、租户、配置版本；停用、修改和删除会取消既有连接。
+pub mod settings;
 pub mod udp;
 use crate::{desired_tunnels, unix_now, AppState};
 use anyhow::{Context, Result};
@@ -18,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, Mutex},
     task::{JoinHandle, JoinSet},
 };
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
@@ -54,15 +55,11 @@ struct OpenStream {
     socket: BoxIo,
     peer: Option<IpAddr>,
     cancel: CancellationToken,
-    permit: OwnedSemaphorePermit,
+    permit: nexo_tunnel::lanes::Permit,
 }
-#[derive(Clone)]
-struct DataSession {
-    sender: mpsc::Sender<OpenStream>,
-    cancel: CancellationToken,
-    permits: Arc<Semaphore>,
-}
+type DataSession = Arc<nexo_tunnel::lanes::Pool<OpenStream>>;
 struct ControlSession {
+    transport: Option<settings::Live>,
     sender: mpsc::Sender<ServerControlMessage>,
     cancel: CancellationToken,
     // 仅在 mTLS、设备身份和 Hello 全部通过后记录；连接替换或撤销时随会话清理。
@@ -80,6 +77,10 @@ struct Connections {
 
 /// 监听器与连接的拥有者：协调串行化，连接任务使用取消令牌，不靠数据库标记假装关闭。
 pub struct Runtime {
+    // 只缓存已经校验的服务版本。写连接在授权相关行变更时同步清空，
+    // 包括事务回滚：回滚后至多多读一次，不会把旧许可带入下一次开流。
+    grants: Arc<std::sync::Mutex<HashMap<String, Service>>>,
+    pub analytics_reader: Option<PathBuf>,
     pub direct: crate::direct::Runtime,
     udp_budget: nexo_tunnel::udp::Budget,
     pub traffic: crate::traffic::Collector,
@@ -94,6 +95,8 @@ pub struct Runtime {
 impl Runtime {
     pub fn new(bind: IpAddr) -> Self {
         Self {
+            grants: Default::default(),
+            analytics_reader: None,
             udp_budget: Default::default(),
             direct: Default::default(),
             traffic: crate::traffic::Collector::default(),
@@ -105,6 +108,26 @@ impl Runtime {
             reconcile_lock: Mutex::new(()),
             stop: CancellationToken::new(),
         }
+    }
+
+    pub fn watch_grants(&self, db: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+        let grants = self.grants.clone();
+        db.update_hook(Some(
+            move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                if matches!(
+                    table,
+                    "tunnels"
+                        | "devices"
+                        | "tenants"
+                        | "service_nodes"
+                        | "relay_node_grants"
+                        | "relay_group_grants"
+                        | "relay_group_members"
+                ) {
+                    grants.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                }
+            },
+        ))
     }
 
     pub async fn run(state: AppState) {
@@ -517,18 +540,15 @@ async fn handoff(
     let Some(session) = session else {
         return;
     };
-    let Some(permit) =
-        nexo_tunnel::reserve_forwarding_slot(session.permits, cancel, &session.cancel).await
-    else {
-        return;
-    };
-    let _ = session.sender.try_send(OpenStream {
-        service: service.clone(),
-        socket,
-        peer,
-        cancel: cancel.child_token(),
-        permit,
-    });
+    session
+        .send(cancel, |permit| OpenStream {
+            service: service.clone(),
+            socket,
+            peer,
+            cancel: cancel.child_token(),
+            permit,
+        })
+        .await;
 }
 
 fn ensure_device_enabled(db: &rusqlite::Connection, device: &str) -> Result<()> {
@@ -601,7 +621,7 @@ pub async fn serve(state: AppState, listener: TcpListener, data: bool) -> Result
             incoming = listener.accept() => {
                 let (socket, peer) = incoming?; let mut tls_config = (*state.authority.server_config()).clone();
                 if data {
-                    tls_config.alpn_protocols = vec![nexo_protocol::direct::ALPN.to_vec(), nexo_tunnel::compression::ALPN.to_vec()];
+                    tls_config.alpn_protocols = vec![nexo_protocol::direct::ALPN.to_vec(), nexo_tunnel::reliable::POOL_ALPN.to_vec(),nexo_tunnel::lanes::ALPN.to_vec(), nexo_tunnel::compression::ALPN.to_vec()];
                 }
                 let acceptor = TlsAcceptor::from(Arc::new(tls_config)); let state = state.clone();
                 tasks.spawn(async move {
@@ -647,6 +667,11 @@ async fn control_session(
     anyhow::ensure!(device_id == device, "设备 ID 与客户端证书不一致");
     let cancel = state.tunnel_runtime.stop.child_token();
     let (sender, mut receiver) = mpsc::channel(8);
+    let capable = capabilities
+        .iter()
+        .any(|v| v == nexo_protocol::transport::CAPABILITY);
+    let (mode_tx, mut modes) = tokio::sync::watch::channel(None);
+    let (reports, latest) = tokio::sync::watch::channel(None);
     {
         let mut connections = state.tunnel_runtime.connections.lock().await;
         let db = state
@@ -655,6 +680,9 @@ async fn control_session(
             .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
         ensure_device_enabled(&db, &device)?;
         crate::identity_runtime::accept_certificate(&db, &device, &fingerprint)?;
+        if capable {
+            mode_tx.send_replace(settings::mode(&db, &device)?);
+        }
         db.execute(
             "UPDATE devices SET status='online',agent_version=?1,last_seen_at=?2 WHERE id=?3",
             params![agent_version, unix_now(), device],
@@ -671,6 +699,10 @@ async fn control_session(
         if let Some(previous) = connections.control.insert(
             device.clone(),
             ControlSession {
+                transport: capable.then_some(settings::Live {
+                    mode: mode_tx,
+                    latest,
+                }),
                 sender: sender.clone(),
                 cancel: cancel.clone(),
                 public_ipv4: public_ipv4(peer),
@@ -681,23 +713,39 @@ async fn control_session(
         ) {
             previous.cancel.cancel();
             udp::disconnect(&mut connections, &device);
+            if let Some(pool) = connections.data.remove(&device) {
+                pool.cancel.cancel();
+            }
         }
     }
     let result: Result<()> = async {
-        diagnostics.send(&mut write, &ServerControlMessage::HelloAccepted { nodes: crate::nodes::services::agent_nodes(&state,&device)?, capabilities: vec![nexo_protocol::direct::CAPABILITY.into(),nexo_protocol::nodes::CAPABILITY.into()], server_time: unix_now(), tunnels: desired_tunnels(&state, &device)?, tunnel_endpoint: state.tunnel_endpoint.clone(), udp_endpoint: state.udp_endpoint.clone() }).await?;
+        let mut supported=vec![nexo_protocol::direct::CAPABILITY.into(),nexo_protocol::nodes::CAPABILITY.into()];
+        if capable {supported.push(nexo_protocol::transport::CAPABILITY.into());}
+        let stream_transport=*modes.borrow_and_update();
+        diagnostics.send(&mut write, &ServerControlMessage::HelloAccepted {stream_transport, nodes: crate::nodes::services::agent_nodes(&state,&device)?, capabilities:supported, server_time: unix_now(), tunnels: desired_tunnels(&state, &device)?, tunnel_endpoint: state.tunnel_endpoint.clone(), udp_endpoint: state.udp_endpoint.clone() }).await?;
         let deadline = tokio::time::sleep(Duration::from_secs(45)); tokio::pin!(deadline);
         loop { tokio::select! {
             _ = cancel.cancelled() => break,
             _ = &mut deadline => anyhow::bail!("设备心跳超时（45 秒）"),
+            changed=modes.changed(),if capable=>{
+                if changed.is_err(){break;}
+                let mode=*modes.borrow_and_update();
+                diagnostics.send(&mut write,&ServerControlMessage::TransportSettings{mode}).await?;
+            },
             command = receiver.recv() => { let Some(command) = command else { break; }; diagnostics.send(&mut write, &command).await?; },
             incoming = lines.next() => {
                 let line = incoming.context("设备控制通道已断开")??;
                 diagnostics.received();
                 deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(45));
                 match serde_json::from_str::<AgentControlMessage>(&line)? {
+                    AgentControlMessage::TransportReport{report}=>{
+                        anyhow::ensure!(capable && settings::bounded(&report),"设备传输报告无效");
+                        reports.send_replace(Some((unix_now(),report)));
+                    },
                     AgentControlMessage::NodeLatency{node_id,rtt_ms}=>{
                         if node_id=="local" || crate::nodes::services::agent_nodes(&state,&device)?.iter().any(|n|n.id==node_id) {
-                            state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?.execute("INSERT INTO relay_latency(device_id,node_id,rtt_ms,checked_at) VALUES(?1,?2,?3,?4) ON CONFLICT(device_id,node_id) DO UPDATE SET rtt_ms=(rtt_ms*3+excluded.rtt_ms)/4,samples=samples+1,checked_at=excluded.checked_at",params![device,node_id,rtt_ms.min(30000),unix_now()])?;
+                            let db=state.db.lock().map_err(|_|anyhow::anyhow!("数据库锁不可用"))?;
+                            crate::nodes::selection::record(&db,&device,&node_id,rtt_ms,unix_now())?;
                         }
                     },
                     AgentControlMessage::NodeBudget{request_id,node_id,service_id,revision,bytes}=>{
@@ -808,21 +856,42 @@ fn apply_results(
 }
 
 fn allowed(state: &AppState, service: &Service, device: &str) -> Result<bool> {
+    if service.device != device {
+        return Ok(false);
+    }
+    let grants = &state.tunnel_runtime.grants;
+    if grants
+        .lock()
+        .map_err(|_| anyhow::anyhow!("授权快照不可用"))?
+        .get(&service.id)
+        == Some(service)
+    {
+        return Ok(true);
+    }
     let db = state
         .db
         .lock()
         .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM tunnels t JOIN devices d ON d.id=t.device_id AND d.tenant_id=t.tenant_id JOIN tenants w ON w.id=t.tenant_id AND w.enabled=1 WHERE t.service_mode='tunnel' AND t.id=?1 AND t.device_id=?2 AND t.apply_revision=?3 AND t.enabled=1 AND t.deleted_at IS NULL AND d.status='online')", params![service.id,device,service.revision], |r| r.get(0))?)
+    let valid:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM tunnels t JOIN devices d ON d.id=t.device_id AND d.tenant_id=t.tenant_id JOIN tenants w ON w.id=t.tenant_id AND w.enabled=1 WHERE t.service_mode='tunnel' AND t.id=?1 AND t.device_id=?2 AND t.apply_revision=?3 AND t.tenant_id=?4 AND t.enabled=1 AND t.deleted_at IS NULL AND d.status='online' AND EXISTS(SELECT 1 FROM authorized_service_nodes a WHERE a.service_id=t.id AND a.node_id='local'))", params![service.id,device,service.revision,service.tenant], |r| r.get(0))?;
+    // 先 DB 后快照，发布时仍持有 DB 锁，防止撤权后迟到的查询重新写入许可。
+    if valid {
+        grants
+            .lock()
+            .map_err(|_| anyhow::anyhow!("授权快照不可用"))?
+            .insert(service.id.clone(), service.clone());
+    }
+    Ok(valid)
 }
 
 async fn data_session(
     state: AppState,
-    stream: TlsStream<TcpStream>,
+    mut stream: TlsStream<TcpStream>,
     device: String,
     fingerprint: String,
 ) -> Result<()> {
+    let pooled = nexo_tunnel::reliable::pooled(stream.get_ref().1.alpn_protocol());
     let compression_supported =
-        stream.get_ref().1.alpn_protocol() == Some(nexo_tunnel::compression::ALPN);
+        pooled || stream.get_ref().1.alpn_protocol() == Some(nexo_tunnel::compression::ALPN);
     // 仅普通 Yamux 数据连接禁用 Nagle，避免小帧等待；控制及其他 ALPN 路径不受影响。
     stream
         .get_ref()
@@ -830,8 +899,8 @@ async fn data_session(
         .set_nodelay(true)
         .context("设置隧道数据连接 TCP_NODELAY 失败")?;
     let (sender, mut receiver) = mpsc::channel::<OpenStream>(nexo_tunnel::DEFAULT_MAX_STREAMS);
-    let cancel = state.tunnel_runtime.stop.child_token();
-    {
+    let (group, lane) = nexo_tunnel::lanes::hello(&mut stream, pooled).await?;
+    let (pool, cancel) = {
         let mut connections = state.tunnel_runtime.connections.lock().await;
         let db = state
             .db
@@ -839,23 +908,32 @@ async fn data_session(
             .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
         ensure_device_enabled(&db, &device)?;
         crate::identity_runtime::accept_certificate(&db, &device, &fingerprint)?;
-        let previous = connections.data.insert(
-            device.clone(),
-            DataSession {
-                sender: sender.clone(),
-                cancel: cancel.clone(),
-                permits: Arc::new(Semaphore::new(nexo_tunnel::FORWARDING_SLOTS)),
-            },
-        );
-        if let Some(previous) = previous {
-            previous.cancel.cancel();
+        if !connections
+            .data
+            .get(&device)
+            .is_some_and(|p| p.matches(group))
+        {
+            anyhow::ensure!(lane == 0, "额外数据通道所属会话已失效");
+            let pool = Arc::new(nexo_tunnel::lanes::Pool::new(
+                group,
+                state.tunnel_runtime.stop.child_token(),
+            ));
+            if let Some(previous) = connections.data.insert(device.clone(), pool) {
+                previous.cancel.cancel();
+            }
         }
-    }
+        let pool = connections.data[&device].clone();
+        let stop = pool.attach(lane, sender.clone());
+        (pool, stop)
+    };
+    let mut idle = tokio::time::interval(Duration::from_secs(60));
+    idle.tick().await;
     let mut connection = nexo_tunnel::yamux_connection(stream, yamux::Mode::Server);
     let mut copies = JoinSet::new();
     let result: Result<()> = async { loop { tokio::select! {
         biased;
         _ = cancel.cancelled() => break,
+        _ = idle.tick(),if lane!=0=>{if pool.retire_idle(&sender){break;}},
         // 优先驱动 Yamux 收发与回收，再消费开流请求。
         inbound = nexo_tunnel::next_inbound(&mut connection) => match inbound? {
             Some(_) => anyhow::bail!("设备不允许主动打开服务端逻辑流"),
@@ -867,12 +945,12 @@ async fn data_session(
             if command.cancel.is_cancelled() || !allowed(&state, &command.service, &device)? { continue; }
             let quota = state.tunnel_runtime.quotas.get(&state, &command.service.tenant)?;
             let Some(quota_cancel) = quota.connection() else { continue; };
-            let stream = tokio::time::timeout(Duration::from_secs(10), nexo_tunnel::new_outbound(&mut connection)).await.context("隧道开流超时")??;
+            let (mut stream,owner)=pool.open(&mut connection).await?;
+            if command.cancel.is_cancelled() || !allowed(&state,&command.service,&device)? {continue;}
             let meter = state.tunnel_runtime.traffic.meter(&command.service.tenant, &command.service.id);
             let observed=matches!(command.service.protocol.as_str(),"tcp"|"tcp_udp").then(||Arc::new(std::sync::Mutex::new(state.tunnel_runtime.analytics.session(&command.service.id,"tcp",command.peer))));
-            copies.spawn(state.tunnel_runtime.transfers.track_future(async move {
+            owner.spawn(&mut copies,state.tunnel_runtime.transfers.track_future(async move {
                 let _permit = command.permit;
-                let mut stream = nexo_tunnel::into_tokio_io(stream);
                 let transfer = async {
                     let mut header = LogicalStreamHeader::new(&command.service.id, uuid::Uuid::new_v4().to_string(), command.service.revision)?;
                     header.compressed = compression_supported && command.service.compression_enabled;
@@ -882,7 +960,7 @@ async fn data_session(
                     let mut socket = crate::traffic::Counted::new(&mut command.socket, meter, false).with_quota(quota, quota_cancel.clone());
                     let mut stream=nexo_tunnel::observation::Observed::new(&mut stream,observed.clone(),true);
                     let mut socket=nexo_tunnel::observation::Observed::new(&mut socket,observed.clone(),false);
-                    tokio::io::copy_bidirectional(&mut socket, &mut stream).await?;
+                    nexo_tunnel::transfer::copy(&mut socket,&mut stream,matches!(command.service.protocol.as_str(),"http"|"https")).await?;
                     anyhow::Ok(())
                 };
                 tokio::select! {
@@ -900,7 +978,7 @@ async fn data_session(
     if connections
         .data
         .get(&device)
-        .is_some_and(|current| current.sender.same_channel(&sender))
+        .is_some_and(|current| Arc::ptr_eq(current, &pool) && pool.detach(&sender))
     {
         connections.data.remove(&device);
     }
@@ -1234,7 +1312,9 @@ mod tests {
                     .data
                     .get_mut("mine")
                 {
-                    session.permits = Arc::new(Semaphore::new(1));
+                    session
+                        .permits
+                        .forget_permits(nexo_tunnel::FORWARDING_SLOTS - 1);
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1354,6 +1434,81 @@ mod tests {
             serde_json::from_str::<ServerControlMessage>(&response).unwrap(),
             ServerControlMessage::HelloAccepted { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn transport_policy_is_scoped_persisted_and_negotiated() {
+        use crate::Path;
+        let (state, headers) = crate::tests::domain_fixture();
+        populate(&state);
+        let save = |id: &str, mode: &str, headers| {
+            settings::update(
+                State(state.clone()),
+                headers,
+                Path(id.into()),
+                Json(settings::Input { mode: mode.into() }),
+            )
+        };
+        let mut missing = headers.clone();
+        missing.remove("x-nexo-csrf");
+        assert_eq!(
+            save("mine", "tcp", missing).await.unwrap_err().status,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            save("foreign", "tcp", headers.clone())
+                .await
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            save("mine", "invalid", headers.clone())
+                .await
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        let saved = save("mine", "tcp", headers.clone()).await.unwrap().0;
+        assert_eq!(saved["mode"], "tcp");
+        assert_eq!(saved["online"], false);
+        let config = test_client_config(&state, "mine");
+        let (mut client, task) = test_control_connection(&state, config.clone(), "127.0.0.1").await;
+        test_hello(&mut client, "mine").await;
+        assert_eq!(
+            save("mine", "auto", headers.clone())
+                .await
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::CONFLICT
+        );
+        drop(client);
+        let _ = task.await;
+        let (mut client, task) = test_control_connection(&state, config, "127.0.0.1").await;
+        write_message(
+            &mut client,
+            &AgentControlMessage::Hello {
+                capabilities: vec![nexo_protocol::transport::CAPABILITY.into()],
+                device_id: "mine".into(),
+                agent_version: "test".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut lines = BufReader::new(client).lines();
+        let reply = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap()["stream_transport"],
+            "tcp"
+        );
+        let _ = save("mine", "inherit", headers).await.unwrap();
+        let reply = lines.next_line().await.unwrap().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ServerControlMessage>(&reply).unwrap(),
+            ServerControlMessage::TransportSettings { mode: None }
+        ));
+        drop(lines);
+        let _ = task.await;
     }
 
     #[tokio::test]
@@ -1909,6 +2064,48 @@ mod tests {
         INSERT INTO devices (id,tenant_id,name,status,created_at,updated_at) VALUES ('mine','default','mine','online',0,0),('foreign','other','foreign','online',0,0);
         INSERT INTO tunnels (id,tenant_id,device_id,name,protocol,local_address,local_port,enabled,apply_revision,created_at,updated_at) VALUES ('own','default','mine','own','tcp','127.0.0.1',1234,1,2,0,0),('foreign','other','foreign','foreign','tcp','127.0.0.1',1234,1,1,0,0);").unwrap();
     }
+    #[test]
+    fn warmed_grant_does_not_wait_for_db_and_revocation_is_immediate() {
+        let (state, _) = crate::tests::domain_fixture();
+        populate(&state);
+        let service = Service {
+            id: "own".into(),
+            device: "mine".into(),
+            tenant: "default".into(),
+            revision: 2,
+            protocol: "tcp".into(),
+            port: None,
+            compression_enabled: false,
+        };
+        assert!(allowed(&state, &service, "mine").unwrap());
+        let db = state.db.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = state.clone();
+        let s = service.clone();
+        let worker = std::thread::spawn(move || tx.send(allowed(&other, &s, "mine").unwrap()));
+        let hit = rx.recv_timeout(Duration::from_secs(1));
+        db.execute("UPDATE tenants SET enabled=0 WHERE id='default'", [])
+            .unwrap();
+        drop(db);
+        worker.join().unwrap().unwrap();
+        assert_eq!(hit, Ok(true));
+        assert!(!allowed(&state, &service, "mine").unwrap());
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE tenants SET enabled=1 WHERE id='default'", [])
+            .unwrap();
+        assert!(allowed(&state, &service, "mine").unwrap());
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM service_nodes WHERE service_id='own'", [])
+            .unwrap();
+        assert!(!allowed(&state, &service, "mine").unwrap());
+    }
+
     #[test]
     fn status_batches_skip_unchanged_rows_and_reject_stale_or_deleted_updates() {
         let (state, _) = crate::tests::domain_fixture();

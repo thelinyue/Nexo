@@ -7,5 +7,6 @@ device_name = "Nexo 设备"
 control_endpoint = "" # 留空使用 Server 主机的 9890 端口
 tunnel_endpoint = "" # Server 未下发数据地址时使用；留空使用 Server 主机的 9891 端口
 udp_endpoint = "" # Server 未下发 QUIC 地址时使用；留空沿用 TCP 数据地址
+stream_transport = "auto" # auto 自动选择；tcp 仅 Yamux；quic 优先可靠 QUIC，无法建立时回退到 TCP
 
 caddy_binary = "caddy" # IPv6 直连入口，镜像内置；没有直连服务时不启动

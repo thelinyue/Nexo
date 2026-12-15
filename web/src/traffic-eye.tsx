@@ -123,7 +123,7 @@ function RequestStream({ active, sessions = false, ...props }: StreamProps) {
 }
 
 function RequestStreamPage({ active, base, query, sessions, onService, cursor, onPage }: StreamProps & { cursor: string | null; onPage: (cursor: string | null) => void }) {
-  const page = useResource(() => request<Details>(`${base}/${sessions ? "sessions" : "requests"}?${query}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`), active, cursor ? false : 5000);
+  const page = useResource(signal => request<Details>(`${base}/${sessions ? "sessions" : "requests"}?${query}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { signal }), active, cursor ? false : 5000);
   const [paused, setPaused] = useState(false);
   const retained = useRef<Details | null>(null);
   if (!paused && page.data) retained.current = page.data;
@@ -137,12 +137,19 @@ function RequestStreamPage({ active, base, query, sessions, onService, cursor, o
 /** 首页按 HP-Lite 的空间关系组织：五项 KPI、实时大图、分布/画像、排行/请求流。
  * 统计范围与配额保持独立；每次切换用 key 隔离在途结果，避免跨用户或服务串数。
  */
-export function TrafficEye({ active, base, query }: { active: boolean; base: string; query: string }) {
+export default function TrafficEye({ mode, onMode, active, base, query }: { mode: string; onMode: (value: string) => void; active: boolean; base: string; query: string }) {
   const initial = new URLSearchParams(location.search);
   const [range, setRange] = useState<EyeRange>(ranges.some(([r]) => r === initial.get("eye_range")) ? initial.get("eye_range") as EyeRange : "24h");
-  const [protocol, setProtocol] = useState(["http","https","websocket","tcp","udp"].includes(initial.get("eye_protocol") ?? "") ? initial.get("eye_protocol")! : "");
-  const [mode, setMode] = useState(initial.get("eye_mode") === "reverse_proxy" ? "reverse_proxy" : "tunnel");
-  const [status, setStatus] = useState(["1","2","3","4","5"].includes(initial.get("eye_status") ?? "") ? initial.get("eye_status")! : "");
+  const protocols = mode === "reverse_proxy" ? ["http", "https", "websocket"] : ["http", "https", "websocket", "tcp", "udp"];
+  const [selected, setProtocol] = useState(initial.get("eye_protocol") ?? "");
+  const protocol = protocols.includes(selected) ? selected : "";
+  const transport = protocol === "tcp" || protocol === "udp";
+  const [requestedStatus, setStatus] = useState(initial.get("eye_status") ?? "");
+  const status = !transport && /^[1-5]$/.test(requestedStatus) ? requestedStatus : "";
+  useEffect(() => {
+    if (protocol !== selected) setProtocol("");
+    if (status !== requestedStatus) setStatus("");
+  }, [selected, protocol, status, requestedStatus]);
   const [detail, setDetail] = useState<{ id: string; name: string } | null>(null);
   const params = new URLSearchParams(query); params.set("range", range); if (protocol) params.set("protocol", protocol); if (mode) params.set("mode", mode); if (status) params.set("status_class", status);
   const filters = params.toString();
@@ -154,16 +161,16 @@ export function TrafficEye({ active, base, query }: { active: boolean; base: str
     if (protocol) url.searchParams.set("eye_protocol", protocol); else url.searchParams.delete("eye_protocol");
     history.replaceState(history.state, "", url);
   }, [range, protocol, mode, status]);
-  return <><div className="eye-controls"><h2>流量天眼</h2><div className="eye-scope-controls"><label>服务类型<select aria-label="统计服务类型" value={mode} onChange={e => setMode(e.target.value)}><option value="tunnel">穿透服务</option><option value="reverse_proxy">反向代理</option></select></label><label>协议<select aria-label="统计协议" value={protocol} onChange={e => setProtocol(e.target.value)}><option value="">全部协议</option>{["http", "https", "websocket", "tcp", "udp"].map(p => <option key={p} value={p}>{p.toUpperCase()}</option>)}</select></label><div className="eye-status-filters" role="group" aria-label="请求状态筛选">{[["", "全部"], ["2", "2xx"], ["4", "4xx"], ["5", "5xx"]].map(([value, label]) => <button key={value} aria-pressed={status === value} onClick={() => setStatus(value)}>{label}</button>)}</div><div className="eye-ranges" role="group" aria-label="天眼时间范围">{ranges.map(([value, label]) => <button key={value} aria-pressed={range === value} onClick={() => setRange(value)}>{label}</button>)}</div>{document.fullscreenEnabled && <button className="text-button eye-fullscreen" onClick={e => { const target=e.currentTarget.closest(".home-traffic") as HTMLElement | null; void (document.fullscreenElement ? document.exitFullscreen() : target?.requestFullscreen())?.catch(() => {}); }}>全屏</button>}</div></div>
+  return <><div className="eye-controls"><h2>流量天眼</h2><div className="eye-scope-controls"><label>服务类型<select aria-label="统计服务类型" value={mode} onChange={e => onMode(e.target.value)}><option value="tunnel">穿透服务</option><option value="reverse_proxy">反向代理</option></select></label><label>协议<select aria-label="统计协议" value={protocol} onChange={e => setProtocol(e.target.value)}><option value="">全部协议</option>{protocols.map(p => <option key={p} value={p}>{p.toUpperCase()}</option>)}</select></label><div className="eye-status-filters" role="group" aria-label="请求状态筛选">{[["", "全部"], ["1", "1xx"], ["2", "2xx"], ["3", "3xx"], ["4", "4xx"], ["5", "5xx"]].map(([value, label]) => <button key={value} disabled={transport} aria-pressed={status === value} onClick={() => setStatus(value)}>{label}</button>)}</div><div className="eye-ranges" role="group" aria-label="天眼时间范围">{ranges.map(([value, label]) => <button key={value} aria-pressed={range === value} onClick={() => setRange(value)}>{label}</button>)}</div>{document.fullscreenEnabled && <button className="text-button eye-fullscreen" onClick={e => { const target=e.currentTarget.closest(".home-traffic") as HTMLElement | null; void (document.fullscreenElement ? document.exitFullscreen() : target?.requestFullscreen())?.catch(() => {}); }}>全屏</button>}</div></div>
     <EyeData key={`${query}:${filters}`} active={active} base={`${base}/analytics`} query={filters} range={range} onService={(id, name) => setDetail({ id, name })} />
     {detail && <Modal title={`${detail.name} · 统计`} className="eye-detail" onClose={() => setDetail(null)}><div className="modal-body"><EyeData key={detail.id} active={active} base={`${base}/analytics`} query={`${new URLSearchParams({ ...Object.fromEntries(params), tunnel_id: detail.id })}`} range={range} compact onService={(id, name) => setDetail({ id, name })} /></div></Modal>}
   </>;
 }
 
 function EyeData({ active, base, query, range, compact = false, onService }: { active: boolean; base: string; query: string; range: EyeRange; compact?: boolean; onService: (id: string, name: string) => void }) {
-  const summary = useResource(() => request<Summary>(`${base}/summary?${query}`), active, 5000, compact);
+  const summary = useResource(signal => request<Summary>(`${base}/summary?${query}`, { signal }), active, range === "live" ? 5000 : range === "1h" ? 15000 : 60000, compact);
   const liveQuery = new URLSearchParams(query); liveQuery.set("range", "live");
-  const live = useResource(() => request<Summary>(`${base}/summary?${liveQuery}`), active && range !== "live", 5000, compact);
+  const live = useResource(signal => request<Summary>(`${base}/summary?${liveQuery}`, { signal }), active && range !== "live", 5000, compact);
   const data = summary.data;
   const total = data?.totals;
   const avg = total?.requests ? total.duration_ms / total.requests : null;

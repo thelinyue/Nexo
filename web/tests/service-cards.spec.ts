@@ -22,6 +22,11 @@ test("卡片空白打开网页一次，详情与不可访问服务不触发新�
   expect(context.pages()).toHaveLength(2);
   await expect(page).toHaveURL(/#\/services$/);
   await popup.close();
+  await page.locator(".service-row").filter({ hasText: "已关闭应用" }).locator(".application-status").click();
+  const detail = page.getByRole("dialog", { name: "已关闭应用", exact: true });
+  await expect(detail).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(detail).toBeHidden();
   for (const name of ["已关闭应用", "等待配置", "SSH"]) {
     await page.locator(".service-row").filter({ has: page.getByRole("link", { name, exact: true }) }).click({ position: { x: 2, y: 2 } });
     await expect(page).toHaveURL(/#\/services$/);

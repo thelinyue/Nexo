@@ -11,8 +11,8 @@ import type { NodeQuota } from "./node-traffic-quota";
 import { bytes } from "./traffic-quota";
 import "./nodes.css";
 
-export type NodeLatency = { device_id: string; device_name: string; rtt_ms: number; checked_at: number; samples: number; fresh: boolean };
-export type RelayNode = { traffic_quota?: NodeQuota; can_manage_quota?: boolean; id: string; name: string; public_ipv4: string; control_port: number; status: string; approved: boolean; enabled: boolean; registered: boolean; can_enroll?: boolean; assigned?: boolean; selectable?: boolean; reverse_proxy_supported?: boolean; reverse_proxy_selectable?: boolean; enrollment_expires_at?: number; os?: string; architecture?: string; version?: string; last_seen?: number; connections: number; services: { id: string; name: string; enabled?: boolean; alternatives?: { id: string; name: string }[] }[]; workspace_ids?: string[]; latencies: NodeLatency[]; error?: string; update?: { stage: string; target_version: string; error?: string }; events?: { message: string; occurred_at: number }[] };
+export type NodeLatency = { device_id: string; device_name: string; rtt_ms: number; jitter_ms?: number; checked_at: number; samples: number; fresh: boolean };
+export type RelayNode = { traffic_quota?: NodeQuota; can_manage_quota?: boolean; id: string; name: string; public_ipv4: string; control_port: number; status: string; approved: boolean; enabled: boolean; registered: boolean; can_enroll?: boolean; assigned?: boolean; selectable?: boolean; reverse_proxy_supported?: boolean; reverse_proxy_selectable?: boolean; enrollment_expires_at?: number; os?: string; architecture?: string; version?: string; last_seen?: number; connections: number; services: { id: string; name: string; enabled?: boolean; quality_score?: number | null; selection_reason?: string | null; alternatives?: { id: string; name: string }[] }[]; workspace_ids?: string[]; latencies: NodeLatency[]; error?: string; update?: { stage: string; target_version: string; error?: string }; events?: { message: string; occurred_at: number }[] };
 type NodeRelease = { version: string; architectures: string[] };
 type UpdateJob = { id: string; target_version: string; status: string; items: { node_id: string; stage: string; error?: string }[] };
 export type NodeList = { nodes: RelayNode[]; server_version: string };
@@ -41,7 +41,8 @@ export function NodeLatencyView({ node, compact = false, onDetails }: { node: Re
     <span className="node-latency-reading"><strong className={values.length ? "" : "node-measurement-pending"}>{values.length ? <>{low === high ? low : `${low}–${high}`}<small> ms</small></> : "待测速"}</strong><ChevronRight size={14} aria-hidden="true" /></span>
   </button>;
   return <div className="node-latency" aria-label="设备到节点延迟"><span className="helper">设备到节点</span><strong>{label}</strong>{!fresh.length && !!samples.length && <small>上次测量 · 已过期</small>}
-    {!!node.latencies.length && <details><summary>逐设备延迟（{node.latencies.length}）</summary><ul>{node.latencies.map(sample => <li key={sample.device_id}><span>{sample.device_name}</span><strong>{sample.rtt_ms} ms</strong><small>{!fresh.includes(sample) && "上次测量 "}{dateText(sample.checked_at)}</small></li>)}</ul></details>}
+    {!!node.latencies.length && <details><summary>逐设备延迟（{node.latencies.length}）</summary><ul>{node.latencies.map(sample => <li key={sample.device_id}><span>{sample.device_name}</span><strong>{sample.rtt_ms} ms</strong><small>{!fresh.includes(sample) && "上次测量 "}{dateText(sample.checked_at)}{sample.jitter_ms != null && sample.samples >= 2 && ` · 抖动 ${sample.jitter_ms} ms`}</small></li>)}</ul></details>}
+    <span className="helper">{node.status === "online" ? "活跃连接" : "上次连接数"}</span><strong>{node.connections}</strong>
   </div>;
 }
 
@@ -50,11 +51,11 @@ export function NodesPage({ admin, active, csrf }: { admin: boolean; active: boo
   const navigation = useContext(PageNavigationContext); const desktop = navigation?.desktop;
   const topHeader = Boolean(navigation && (navigation.standalone || !desktop));
   const api = useApi();
-  const resource = useResource(() => api<NodeList>("/api/v1/nodes"), active, 10000);
-  const releases = useResource(() => api<NodeRelease[]>("/api/v1/node-releases"), active && admin, false);
-  const jobs = useResource(() => api<UpdateJob[]>("/api/v1/node-update-jobs"), active && admin, 10000);
+  const resource = useResource(signal => api<NodeList>("/api/v1/nodes", { signal }), active, 10000);
+  const releases = useResource(signal => api<NodeRelease[]>("/api/v1/node-releases", { signal }), active && admin, false);
+  const jobs = useResource(signal => api<UpdateJob[]>("/api/v1/node-update-jobs", { signal }), active && admin, 10000);
   const [forceJob, setForceJob] = useState<string | null>(null);
-  const groups = useResource(() => api<NodeGroup[]>("/api/v1/node-groups"), active, 10000);
+  const groups = useResource(signal => api<NodeGroup[]>("/api/v1/node-groups", { signal }), active, 60000);
   const [groupFilter, setGroupFilter] = useState(""); const [groupDialog, setGroupDialog] = useState(false);
   const [search, setSearch] = useState(""); const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<string[]>([]); const [creating, setCreating] = useState(false);
@@ -80,6 +81,7 @@ export function NodesPage({ admin, active, csrf }: { admin: boolean; active: boo
   return <div className="nodes-page">
     <PageHeader title="节点" topContent={searchField} action={admin && desktop && <button className="secondary-button" disabled={!groups.data} onClick={() => setGroupDialog(true)}>节点组</button>} createAction={(desktop || !detail) && <CreateButton label="节点" onClick={() => setCreating(true)} />} />
     <div className="node-filters">{!topHeader && searchField}<span className="node-filter-control"><select aria-label="筛选节点" value={filter} onChange={e => { setFilter(e.target.value); setSelected([]); }}><option value="">全部状态</option>{Object.entries(statuses).map(([key, label]) => <option key={key} value={key}>{label}</option>)}{admin && <option value="updates">可更新</option>}</select></span><span className="node-filter-control"><select aria-label="筛选节点组" value={groupFilter} onChange={e => { setGroupFilter(e.target.value); setSelected([]); }}><option value="">全部节点组</option>{groups.data?.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}</select></span>{admin && !desktop && <button className="text-button" disabled={!groups.data} onClick={() => setGroupDialog(true)}>节点组</button>}{admin && !selecting && <button className="text-button" disabled={!nodes.some(available)} onClick={() => setSelecting(true)}>批量更新</button>}</div>
+    {!!nodes.length && (search || filter || groupFilter) && <div className="service-filter-result"><span role="status">找到 {nodes.length} 个节点</span><button className="text-button" onClick={() => { setSearch(""); setFilter(""); setGroupFilter(""); setSelected([]); }}>清除筛选</button></div>}
     {admin && selecting && <div className="node-batch-bar" role="region" aria-label="批量更新选择"><span role="status">已选择 {selectedNodes.length} 个节点</span><div><button className="text-button" onClick={() => { setSelecting(false); setSelected([]); }}>取消</button><button className="primary-button" disabled={!selectedNodes.length} onClick={() => setUpdate(selectedNodes)}>继续</button></div></div>}
     <Notice error={resource.error ?? groups.error ?? releases.error ?? jobs.error ?? error} onRetry={() => { setError(null); void resource.reload(); void groups.reload(); if (admin) { void releases.reload(); void jobs.reload(); } }} updatedAt={resource.updatedAt} />
     {admin && jobs.data?.filter(job => ["queued", "running", "paused"].includes(job.status)).map(job => <section className="panel node-job" key={job.id} aria-label="节点维护任务"><strong>顺序更新 · v{job.target_version} · {job.status === "paused" ? "已暂停" : "进行中"}</strong><ol>{job.items.map(item => <li key={item.node_id}>{data?.nodes.find(n => n.id === item.node_id)?.name ?? item.node_id} · {stages[item.stage] ?? item.stage}{item.error && <p className="form-error">{item.error}</p>}</li>)}</ol>{["queued", "paused"].includes(job.status) && <div className="node-dialog-actions">{(job.items.some(item => item.stage === "draining") ? [["wait", "继续等待"], ["force", "中断连接后更新"], ["cancel", "取消任务"]] : [["retry", "重试"], ["skip", "跳过当前节点"], ["cancel", "取消余下任务"]]).map(([action, label]) => <button className="text-button" key={action} onClick={async () => { if (action === "force" && forceJob !== job.id) { setForceJob(job.id); return; } try { await api(`/api/v1/node-update-jobs/${job.id}`, { method: "POST", body: JSON.stringify({ action }) }, csrf); setForceJob(null); void jobs.reload(); void resource.reload(); } catch (e) { setError(errorText(e)); } }}>{action === "force" && forceJob === job.id ? "确认中断连接并更新" : label}</button>)}</div>}</section>)}
@@ -139,7 +141,7 @@ function NodeDetail({ node, admin, csrf, onClose, onRemove }: { node: RelayNode;
   const [busy, setBusy] = useState(false); const [error, setError] = useState<string | null>(null); const [restart, setRestart] = useState(false); const [interruption, setInterruption] = useState(false);
   async function perform(path: string, method: string, body?: unknown) { setBusy(true); setError(null); try { await api(path, { method, body: body === undefined ? undefined : JSON.stringify(body) }, csrf); onClose(); } catch (e) { setError(errorText(e)); } finally { setBusy(false); } }
   const path = `/api/v1/nodes/${encodeURIComponent(node.id)}`;
-  const live = useResource(() => api<RelayNode>(path), true, 3000, true);
+  const live = useResource(signal => api<RelayNode>(path, { signal }), true, 3000, true);
   const current = live.data ?? node;
   const editable = admin;
   const [tab, setTab] = useState("overview");
@@ -170,7 +172,14 @@ function NodeDetail({ node, admin, csrf, onClose, onRemove }: { node: RelayNode;
         <Notice error={current.update?.error ?? current.error ?? live.error} onRetry={live.error ? () => void live.reload() : undefined} />
         {current.traffic_quota && <NodeQuotaSummary quota={current.traffic_quota} onEdit={current.can_manage_quota ? () => setQuotaEditing(true) : undefined} />}
         <section className="node-section"><h3>设备延迟</h3><NodeLatencyView node={current} /></section>
-        <section className="node-section"><h3>关联服务 <span>{current.services.length}</span></h3>{current.services.length ? <ul className="node-service-list">{current.services.map(service => <li key={service.id}><a href={`#/services/${encodeURIComponent(service.id)}`} onClick={() => { if (!dirty) onClose(); }}>{service.name}<ChevronRight size={16} aria-hidden="true" /></a></li>)}</ul> : <p className="helper">尚无关联服务</p>}</section>
+        <section className="node-section"><h3>关联服务 <span>{current.services.length}</span></h3>
+          {current.services.some(service => service.quality_score != null) && <p className="helper">综合评分越低越好，按各服务的回源质量、节点负载和入口探测计算。</p>}
+          {current.services.length ? <ul className="node-service-list">{current.services.map(service => <li key={service.id}>
+            <a href={`#/services/${encodeURIComponent(service.id)}`} onClick={() => { if (!dirty) onClose(); }}>{service.name}<ChevronRight size={16} aria-hidden="true" /></a>
+            {service.quality_score != null && <p className="helper">综合评分 {service.quality_score}</p>}
+            {service.selection_reason && <p className="helper">选中原因：{service.selection_reason}</p>}
+          </li>)}</ul> : <p className="helper">尚无关联服务</p>}
+        </section>
         {!!current.events?.length && <details className="node-section node-events"><summary>操作记录（{current.events.length}）</summary><ul>{current.events.map((event, i) => <li key={i}><span>{event.message}</span><small>{dateText(event.occurred_at)}</small></li>)}</ul></details>}
       </div>
       {editable && <form className="modal-form node-config" id={`${tabId}-config`} role="tabpanel" aria-labelledby={`${tabId}-config-tab`} hidden={tab !== "config"} onSubmit={e => { e.preventDefault(); if (!busy && !current.update) void perform(path, "PUT", { name, public_ipv4: ip, control_port: port, enabled, workspace_ids: grants }); }}>
@@ -192,7 +201,7 @@ function NodeDetail({ node, admin, csrf, onClose, onRemove }: { node: RelayNode;
 function NodeRemoval({ node, groups, csrf, onClose, onRemoved }: { node: RelayNode; groups: NodeGroup[]; csrf?: string | null; onClose: () => void; onRemoved: () => void }) {
   const api = useApi();
   const path = `/api/v1/nodes/${encodeURIComponent(node.id)}`;
-  const live = useResource(() => api<RelayNode>(path), true, 3000, true);
+  const live = useResource(signal => api<RelayNode>(path, { signal }), true, 3000, true);
   const current = live.data ?? node;
   const memberOf = groups.filter(group => group.node_ids.includes(node.id));
   const [busy, setBusy] = useState(false);

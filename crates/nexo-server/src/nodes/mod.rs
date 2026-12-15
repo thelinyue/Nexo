@@ -74,6 +74,9 @@ pub fn migrate(db: &Connection) -> Result<()> {
     // 端口占用改为在服务保存事务中按节点检查；UDP 仍只允许内置节点。
     tx.execute("DROP INDEX IF EXISTS idx_tunnels_tcp_port", [])?;
     for (table, column, definition) in [
+        ("relay_latency", "jitter_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("relay_budgets", "finished_at", "INTEGER"),
+        ("node_traffic_budgets", "finished_at", "INTEGER"),
         (
             "relay_nodes",
             "reverse_proxy_supported",
@@ -119,6 +122,14 @@ pub fn migrate(db: &Connection) -> Result<()> {
             )?;
         }
     }
+    // 旧库缺少结算时间，保守地从升级时开始计算重放窗口。
+    for table in ["relay_budgets", "node_traffic_budgets"] {
+        tx.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS {table}_finished ON {table}(finished_at) WHERE finished=1;
+            UPDATE {table} SET finished_at=unixepoch() WHERE finished=1 AND finished_at IS NULL;"
+        ))?;
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS relay_pending_month ON relay_budgets(tenant_id,month) WHERE finished=0;")?;
     // DNS、服务诊断和节点维护共用同一综合健康定义，避免只看在线或旧探测样本。
     tx.execute_batch("DROP VIEW IF EXISTS relay_healthy_service_nodes; DROP VIEW IF EXISTS relay_ready_service_nodes; CREATE VIEW relay_ready_service_nodes AS
         SELECT s.service_id,s.node_id,t.apply_revision AS revision,n.maintenance
@@ -303,8 +314,8 @@ fn view(
 }
 /// 延迟按设备授权过滤；离线、撤权和超过 45 秒的样本不能被界面误标为实时测量。
 fn latencies(db: &Connection, id: &str, tenant: &str, admin: bool) -> Result<Value, ApiError> {
-    let mut q=db.prepare("SELECT d.id,d.name,l.rtt_ms,l.checked_at,l.samples, d.status='online' AND l.checked_at>?4 AND n.enabled=1 AND n.approved=1 AND n.maintenance=0 AND (n.id='local' OR n.last_seen>?4) FROM relay_latency l JOIN devices d ON d.id=l.device_id JOIN relay_nodes n ON n.id=l.node_id WHERE l.node_id=?1 AND (?3 OR d.tenant_id=?2) AND EXISTS(SELECT 1 FROM relay_node_authorizations g WHERE g.node_id=n.id AND g.tenant_id=d.tenant_id) ORDER BY d.name,d.id").map_err(db_error)?;
-    let samples=q.query_map(params![id,tenant,admin,unix_now()-45],|r|Ok(json!({"device_id":r.get::<_,String>(0)?,"device_name":r.get::<_,String>(1)?,"rtt_ms":r.get::<_,u32>(2)?,"checked_at":r.get::<_,i64>(3)?,"samples":r.get::<_,u32>(4)?,"fresh":r.get::<_,Option<bool>>(5)?.unwrap_or(false)}))).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+    let mut q=db.prepare("SELECT d.id,d.name,l.rtt_ms,l.checked_at,l.samples, d.status='online' AND l.checked_at>?4 AND n.enabled=1 AND n.approved=1 AND n.maintenance=0 AND (n.id='local' OR n.last_seen>?4),l.jitter_ms FROM relay_latency l JOIN devices d ON d.id=l.device_id JOIN relay_nodes n ON n.id=l.node_id WHERE l.node_id=?1 AND (?3 OR d.tenant_id=?2) AND EXISTS(SELECT 1 FROM relay_node_authorizations g WHERE g.node_id=n.id AND g.tenant_id=d.tenant_id) ORDER BY d.name,d.id").map_err(db_error)?;
+    let samples=q.query_map(params![id,tenant,admin,unix_now()-45],|r|Ok(json!({"device_id":r.get::<_,String>(0)?,"device_name":r.get::<_,String>(1)?,"rtt_ms":r.get::<_,u32>(2)?,"checked_at":r.get::<_,i64>(3)?,"samples":r.get::<_,u32>(4)?,"fresh":r.get::<_,Option<bool>>(5)?.unwrap_or(false),"jitter_ms":r.get::<_,u32>(6)?}))).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
     Ok(json!(samples))
 }
 async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -338,6 +349,36 @@ async fn detail(
     let admin = accounts::require_admin(&state, &headers).is_ok();
     let db = state.db.lock().map_err(db_error)?;
     let mut node = view(&state, &db, &id, &session.tenant_id, admin)?;
+    // 入口失败次数属于具体服务，不能把节点平均分当作该服务的选路分数。
+    let connections = node["connections"].as_u64().unwrap_or_default();
+    let mut quality=db.prepare("SELECT t.id,l.rtt_ms,l.jitter_ms,p.failures,
+        CASE WHEN t.enabled AND t.distribution_mode IN ('manual','latency') AND s.node_id=?1 THEN s.reason END
+        FROM authorized_service_nodes a JOIN tunnels t ON a.service_id=t.id
+        LEFT JOIN relay_selection s ON s.service_id=t.id
+        LEFT JOIN relay_healthy_service_nodes h ON h.node_id=a.node_id AND h.service_id=t.id
+        LEFT JOIN relay_public_health p ON p.node_id=h.node_id AND p.service_id=t.id
+        LEFT JOIN relay_latency l ON l.device_id=t.device_id AND l.node_id=h.node_id AND l.samples>=3 AND l.checked_at>unixepoch()-45
+        WHERE a.node_id=?1 AND t.deleted_at IS NULL AND (?3 OR t.tenant_id=?2)").map_err(db_error)?;
+    let values = quality
+        .query_map(params![id, session.tenant_id, admin], |r| {
+            let score = match r.get::<_, Option<u32>>(1)? {
+                Some(rtt) => Some(selection::score(rtt, r.get(2)?, connections, r.get(3)?)),
+                None => None,
+            };
+            Ok((
+                r.get::<_, String>(0)?,
+                (score, r.get::<_, Option<String>>(4)?),
+            ))
+        })
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
+        .map_err(db_error)?;
+    for service in node["services"].as_array_mut().unwrap() {
+        if let Some((score, reason)) = values.get(service["id"].as_str().unwrap()) {
+            service["quality_score"] = json!(score);
+            service["selection_reason"] = json!(reason);
+        }
+    }
     if admin {
         let mut q=db.prepare("SELECT message,occurred_at FROM relay_node_events WHERE node_id=?1 ORDER BY id DESC LIMIT 50").map_err(db_error)?;
         node["events"] = json!(q

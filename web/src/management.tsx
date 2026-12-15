@@ -2,6 +2,7 @@ import { PageNavigationContext, useResourceDeletions } from "./navigation";
 import { useContext, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { DeviceRecovery } from "./recovery";
+import { TransportSettings } from "./transport-settings";
 import { AgentEnrollment } from "./agent-enrollment";
 import { deviceNeedsUpdate, deviceVersionText } from "./agent-version";
 import type { AgentRelease } from "./agent-version";
@@ -21,7 +22,7 @@ function IdentityCertificateDetails({ certificate, offline = false, server = fal
 
 /** 内部身份独立于公网 HTTPS；异常自动展开，正常状态仍可按需查看。 */
 export function ServerIdentityCard({ active }: { active: boolean }) {
-  const resource = useResource(() => request<TransportIdentity>("/api/v1/transport-identity"), active);
+  const resource = useResource(signal => request<TransportIdentity>("/api/v1/transport-identity", { signal }), active);
   const identity = resource.data;
   const attention = Boolean(resource.error || identity?.ca_needs_attention || identity?.server.error || identity && ["expiring", "retry_wait", "expired"].includes(identity.server.status));
   return <section className="panel detail-panel server-identity" aria-label="服务端内部证书"><h2>内部身份</h2><details className="domain-diagnostics" open={attention}><summary><span className={attention ? "form-error" : undefined}>{identity ? identityCertificateLabel(identity.server) : resource.error ? "读取失败" : "读取中"}</span><ChevronRight size={17} /></summary><div className="domain-diagnostics-body"><Notice updatedAt={resource.updatedAt} error={resource.error} onRetry={() => void resource.reload()} />{identity && <><IdentityCertificateDetails certificate={identity.server} server /><p className="helper">内部 CA 到期：{dateText(identity.ca_expires_at)}</p></>}</div></details>{identity?.ca_needs_attention && <p className="form-error" role="status">内部 CA 需维护，请安排信任根更换。</p>}</section>;
@@ -30,13 +31,21 @@ export function ServerIdentityCard({ active }: { active: boolean }) {
 export function AgentsPage({ route, active, csrf, back }: { route: string; active: boolean; csrf?: string | null; back: string }) {
   const navigation = useContext(PageNavigationContext);
   const request = useApi();
-  const resource = useResource(async () => { const [devices, enrollments, tunnels] = await Promise.all([request<Device[]>("/api/v1/devices"), request<Enrollment[]>("/api/v1/enrollments"), request<Tunnel[]>("/api/v1/tunnels")]); return { devices, enrollments, tunnels }; }, active);
+  const detailId = route.startsWith("#/agents/") ? route.slice("#/agents/".length) : null;
+  // 列表使用设备返回的服务计数，只有详情需要完整关联服务。
+  const resource = useResource(async signal => {
+    const [devices, enrollments, tunnels] = await Promise.all([
+      request<Device[]>("/api/v1/devices", { signal }),
+      request<Enrollment[]>("/api/v1/enrollments", { signal }),
+      detailId ? request<Tunnel[]>("/api/v1/tunnels", { signal }) : [],
+    ]);
+    return { devices, enrollments, tunnels };
+  }, active);
   // 公开版本信息不随代管空间切换，也不参与设备列表每 5 秒的数据刷新。
-  const releases = useResource(() => request<AgentRelease>("/api/v1/agent-release"), active, 15 * 60 * 1000);
+  const releases = useResource(signal => request<AgentRelease>("/api/v1/agent-release", { signal }), active, 15 * 60 * 1000);
   useResourceDeletions(routes => { if (routes.some(route => route.startsWith("#/agents/"))) resource.setData(previous => previous && ({ ...previous, devices: previous.devices.filter(item => !routes.includes(`#/agents/${encodeURIComponent(item.id)}`)) })); });
   const [enrolling, setEnrolling] = useState(false); const [approveId, setApproveId] = useState<string | null>(null); const [deleting, setDeleting] = useState<Device | null>(null);
   const [recovering, setRecovering] = useState<Device | null>(null); const [cancelInvite, setCancelInvite] = useState<Enrollment | null>(null);
-  const detailId = route.startsWith("#/agents/") ? route.slice("#/agents/".length) : null;
   const data = resource.data; const detail = data?.devices.find(item => encodeURIComponent(item.id) === detailId);
   const release = releases.error ? null : releases.data;
   const pending = data?.enrollments.filter(item => ["awaiting_agent", "awaiting_approval"].includes(item.status)) ?? [];
@@ -48,6 +57,7 @@ export function AgentsPage({ route, active, csrf, back }: { route: string; activ
     <Notice error={releases.error} onRetry={() => void releases.reload()} />
     {data && (detailId ? detail ? <>
       <section className="panel detail-panel"><div className="detail-heading"><h2>{detail.name}</h2><Status kind="agent" value={detail.status} /></div><p className="helper">设备版本 · {deviceVersionText(detail.agent_version)}</p>{deviceNeedsUpdate(detail.agent_version, release?.version) && <div className="device-update-notice" role="status"><span>建议更新至 v{release!.version}</span>{release?.release_url && <a className="text-link" href={release.release_url} target="_blank" rel="noopener noreferrer">查看更新说明</a>}</div>}{detail.status !== "online" && <div className="notice"><p>设备离线，关联服务暂时无法转发。</p><p>最近连接：{dateText(detail.last_seen_at)} · {identityCertificateLabel(detail.certificate)}</p><p className="helper">请先检查主机上的客户端是否运行及能否连接服务端；身份过期或损坏时再恢复身份。</p></div>}</section>
+      <TransportSettings key={detail.id} id={detail.id} active={active} csrf={csrf} />
       <h2 className="section-title">关联服务 · {detail.tunnel_count}</h2>
       <section className="panel agent-services">{data.tunnels.filter(item => item.device_id === detail.id).map(item => <RowLink key={item.id} href={`#/services/${encodeURIComponent(item.id)}`} title={item.name} detail={`${item.protocol.toUpperCase()} · ${item.public_address ?? "等待配置"}`} />)}{!data.tunnels.some(item => item.device_id === detail.id) && <p className="panel-note">暂无关联服务</p>}</section>
       <section className="panel detail-panel"><details className="domain-diagnostics" key={detail.id}><summary><span>设备信息</span><ChevronRight size={17} /></summary><div className="domain-diagnostics-body"><dl><DetailField label="设备识别码"><span className="device-id">{detail.id}</span><CopyButton value={detail.id} label="复制设备识别码" /></DetailField><DetailField label="系统">{detail.os ?? "未知系统"}{detail.architecture ? ` · ${detail.architecture}` : ""}</DetailField><DetailField label="设备版本">{deviceVersionText(detail.agent_version)}</DetailField><DetailField label="最近连接">{dateText(detail.last_seen_at)}</DetailField></dl></div></details></section>
@@ -178,7 +188,7 @@ function DomainCard({ item, onConfigure, onDelete, detail = false }: { item: Dom
 function DomainEvents({ active, domainId }: { active: boolean; domainId: string }) {
   const request = useApi();
   const [open, setOpen] = useState(false);
-  const events = useResource(() => request<{ events: DomainEvent[] }>(`/api/v1/public-domain-runtime-events?domain_id=${encodeURIComponent(domainId)}`), active && open);
+  const events = useResource(signal => request<{ events: DomainEvent[] }>(`/api/v1/public-domain-runtime-events?domain_id=${encodeURIComponent(domainId)}`, { signal }), active && open);
   return <details className="panel domain-events" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>运行日志<ChevronRight size={17} /></summary>
     {open && <div className="domain-events-body"><Notice error={events.error} onRetry={() => void events.reload()} />{events.busy && !events.data && <Loading />}{events.data && (events.data.events.length ? <ol>{events.data.events.map(event => <li key={event.id}><time dateTime={new Date(event.occurred_at * 1000).toISOString()}>{dateText(event.occurred_at)}</time><p>{event.summary}</p></li>)}</ol> : <p className="helper">暂无日志</p>)}</div>}
@@ -188,7 +198,7 @@ function DomainEvents({ active, domainId }: { active: boolean; domainId: string 
 export function DomainsPage({ active, csrf, route, back, initialConfiguration }: { active: boolean; csrf?: string | null; route: string; back: string; initialConfiguration?: Domain }) {
   const navigation = useContext(PageNavigationContext);
   const request = useApi();
-  const resource = useResource(() => request<Domain[]>("/api/v1/public-domains"), active, true, false, initialConfiguration ? [initialConfiguration] : undefined);
+  const resource = useResource(signal => request<Domain[]>("/api/v1/public-domains", { signal }), active, true, false, initialConfiguration ? [initialConfiguration] : undefined);
   const [configuring, setConfiguring] = useState<Domain | null>(initialConfiguration ?? null);
   const [adding, setAdding] = useState(false); const [deleting, setDeleting] = useState<Domain | null>(null); const [saved, setSaved] = useState<string | null>(initialConfiguration ? "已添加" : null);
   useResourceDeletions(routes => {
@@ -199,12 +209,16 @@ export function DomainsPage({ active, csrf, route, back, initialConfiguration }:
   useEffect(() => { if (!active) setSaved(null); }, [active]);
   const detailId = route.startsWith("#/domains/") ? route.slice("#/domains/".length) : null;
   const detail = resource.data?.find(item => encodeURIComponent(item.id) === detailId);
+  const [query, setQuery] = useState("");
+  const visible = resource.data?.filter(item => item.domain.toLowerCase().includes(query.trim().toLowerCase())) ?? [];
   return <div className="domains-page">
     <PageHeader title={detailId ? detail?.domain ?? "域名详情" : "域名"} back={detailId ? back : undefined} createAction={!detailId && Boolean(resource.data?.length) && <CreateButton label="域名" onClick={() => setAdding(true)} />} />
     <Notice updatedAt={resource.updatedAt} error={resource.error ? `${saved ? "操作已完成，刷新失败：" : ""}${resource.error}` : null} onRetry={() => void resource.reload()} />{saved && !resource.error && <p className="helper domain-feedback" role="status">{saved}</p>}{!resource.data && resource.busy && <Loading />}
     {resource.data && (detailId ? detail ? <><DomainCard key={detail.id} item={detail} detail onConfigure={() => setConfiguring(detail)} onDelete={() => setDeleting(detail)} /><DomainEvents key={detail.id} active={active} domainId={detail.id} /></> : <Empty title="域名不存在" detail="域名可能已被删除，或不属于当前空间。"><a href="#/domains" className="secondary-button">返回域名列表</a></Empty> : !resource.data.length ? <Empty kind="domains" title="还没有域名"><button className="primary-button" aria-label="添加 域名" onClick={() => setAdding(true)}>添加域名</button></Empty> : <>
-      <div className="list-caption"><span>{resource.data.length} 个域名</span></div>
-      <section className="domain-list" aria-label="域名列表">{resource.data.map(item => <DomainCard key={item.id} item={item} onConfigure={() => setConfiguring(item)} onDelete={() => setDeleting(item)} />)}</section>
+      <div className="list-caption"><span role="status">{visible.length} 个域名</span></div>
+      {(resource.data.length > 4 || query) && <input type="search" aria-label="搜索域名" placeholder="搜索域名" value={query} onChange={e => setQuery(e.target.value)} />}
+      {!visible.length && <button className="text-button" onClick={() => setQuery("")}>没有匹配的域名，清除筛选</button>}
+      <section className="domain-list" aria-label="域名列表">{visible.map(item => <DomainCard key={item.id} item={item} onConfigure={() => setConfiguring(item)} onDelete={() => setDeleting(item)} />)}</section>
     </>)}
     {adding && active && <DomainForm onClose={() => setAdding(false)} onSave={async (domain, signal) => { const created = await request<Domain>("/api/v1/public-domains", { method: "POST", signal, body: JSON.stringify({ domain, https_enabled: true }) }, csrf); resource.setData(previous => [...(previous ?? []).filter(item => item.id !== created.id), created].sort((a, b) => a.domain.localeCompare(b.domain))); setSaved("已添加"); setAdding(false); if (navigation) navigation.openDomainConfiguration(created); else setConfiguring(created); }} />}
     {configuring && active && <DomainSettings domain={configuring} csrf={csrf} onDelete={() => setDeleting(configuring)} onClose={() => setConfiguring(null)} onSaved={value => { resource.setData(previous => (previous ?? []).map(item => item.id === configuring.id ? { ...item, ...value } : item)); }} />}

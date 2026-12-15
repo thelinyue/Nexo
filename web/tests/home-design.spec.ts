@@ -18,9 +18,10 @@ test("首页默认概览、图内选点与键盘读数跨主题可用", { tag: "
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
   if (info.project.name === "desktop-dark") {
     const attention = (await page.locator(".home-attention").boundingBox())!;
-    const eye = (await page.locator(".eye-throughput").boundingBox())!;
-    expect(attention.y).toBeGreaterThan(eye.y + eye.height);
-    expect(eye.y + eye.height).toBeLessThan(900);
+    const eye = (await page.locator(".home-traffic").boundingBox())!;
+    expect(attention.x).toBeGreaterThanOrEqual(eye.x + eye.width);
+    expect(attention.y).toBeLessThan(500);
+    expect(bounds.y).toBeLessThan(900);
   } else {
     await expect(page.getByRole("button", { name: "展开", exact: true })).toHaveAttribute("aria-expanded", "false");
     await page.getByRole("button", { name: "展开", exact: true }).click();
@@ -99,7 +100,7 @@ test("渐变不跨越缺口，缺失、部分采集、单点和零流量保持�
 
 test("折叠筛选保留对象，用量和实时速率不跟随图内选点", async ({ page }) => {
   await installApiMocks(page);
-  await page.goto("/");
+  await page.goto("/?home_view=usage");
   const filters = page.getByRole("button", { name: "流量筛选", exact: true });
   await filters.click();
   await page.getByLabel("统计用户", { exact: true }).selectOption("alice");

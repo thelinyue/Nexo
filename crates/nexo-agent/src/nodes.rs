@@ -6,6 +6,7 @@ pub async fn run(
     connectors: watch::Receiver<TlsConnector>,
     mut desired: watch::Receiver<Desired>,
     budget: node_budget::Client,
+    network: network::Network,
 ) {
     let mut sessions: HashMap<String, (watch::Sender<Desired>, tokio::task::AbortHandle)> =
         HashMap::new();
@@ -47,6 +48,7 @@ pub async fn run(
                     connectors.clone(),
                     receiver,
                     Some((budget.clone(), node.id.clone())),
+                    network.clone(),
                 ));
                 sessions.insert(node.id.clone(), (sender, task));
             }

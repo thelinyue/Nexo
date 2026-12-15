@@ -30,6 +30,104 @@ pub(crate) fn fixture() -> (AppState, String) {
 }
 
 #[tokio::test]
+async fn direct_failover_requires_fresh_samples_healthy_published_ipv4_and_quota() {
+    let (mut state, domain) = fixture();
+    let svc = service(&state, "agent", "media", 1).unwrap();
+    let now = unix_now();
+    let record = |offset, error| {
+        dns::record_probe(
+            &state.db.lock().unwrap(),
+            "agent",
+            &svc,
+            error,
+            now + offset,
+        )
+        .unwrap()
+    };
+    let held = || {
+        state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT probe_fallback FROM direct_services", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap()
+    };
+    {
+        let db = state.db.lock().unwrap();
+        db.execute("INSERT INTO direct_services(service_id,revision,ready,reported_at) VALUES('media',1,1,?1)",[now]).unwrap();
+        db.execute("INSERT INTO direct_certificates(service_id,device_id,hostname,csr,expires_at) VALUES('media','agent','emby.direct.test','test',?1)",[now+3600]).unwrap();
+        db.execute("INSERT INTO tunnel_applied_states(tunnel_id,revision,status,updated_at) VALUES('media',1,'ready',?1)",[now]).unwrap();
+        db.execute("INSERT INTO relay_service_health(node_id,service_id,revision,healthy,checked_at) VALUES('local','media',1,1,?1)",[now]).unwrap();
+        db.execute("INSERT INTO relay_public_health(node_id,service_id,revision,healthy,checked_at,probe_kind,address) VALUES('local','media',1,1,?1,'https','192.0.2.10')",[now]).unwrap();
+        db.execute("INSERT INTO relay_dns_records VALUES('media',?1,'emby.direct.test','192.0.2.10',NULL,'{}')",[domain]).unwrap();
+        db.execute("INSERT INTO traffic_quota_limits VALUES('default',1)", [])
+            .unwrap();
+    }
+    for offset in [-60, -59, -30] {
+        record(offset, Some("timeout"));
+    }
+    assert!(!held());
+    record(0, Some("timeout"));
+    assert!(held());
+    Arc::make_mut(&mut state.config).direct.probe_enabled = true;
+    assert!(!dns::fallback_ready(&state, &svc, "").await.unwrap());
+    Arc::make_mut(&mut state.config).direct.probe_failover = true;
+    assert!(dns::fallback_ready(&state, &svc, "").await.unwrap());
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE relay_public_health SET healthy=0", [])
+        .unwrap();
+    assert!(!dns::fallback_ready(&state, &svc, "").await.unwrap());
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE relay_public_health SET healthy=1", [])
+        .unwrap();
+    let quota = state.tunnel_runtime.quotas.get(&state, "default").unwrap();
+    let token = quota.connection().unwrap();
+    assert_eq!(quota.datagram(1, &token, || 1), Some(1));
+    assert!(!dns::fallback_ready(&state, &svc, "").await.unwrap());
+    record(30, None);
+    assert!(held());
+    record(60, None);
+    assert!(!held());
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE direct_agents SET selected_address='2001:4860::456'",
+            [],
+        )
+        .unwrap();
+    for offset in [90, 120, 150] {
+        record(offset, Some("stale"));
+    }
+    assert!(!held());
+    let db = state.db.lock().unwrap();
+    assert_eq!(
+        db.query_row("SELECT probe_status FROM direct_services", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "verified"
+    );
+    db.execute("UPDATE direct_services SET ready=0", [])
+        .unwrap();
+    assert!(db
+        .query_row(
+            "SELECT probed_at IS NULL AND probe_streak=0 FROM direct_services",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[tokio::test]
 async fn analytics_sync_and_replay_follow_authenticated_device_ownership() {
     let (state, _) = fixture();
     let batch = || nexo_core::telemetry::Batch {

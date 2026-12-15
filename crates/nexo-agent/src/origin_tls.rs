@@ -4,7 +4,43 @@ use anyhow::{Context, Result};
 use nexo_protocol::TunnelDesiredState;
 use nexo_tunnel::identity;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// 按完整服务快照隔离 TLS 会话票据。地址、SNI、CA、验证模式或修订变化时不得复用。
+/// 小容量短期缓存避免每次视频拖动都从磁盘重读根证书；失败配置不缓存。
+struct CachedOrigin {
+    tunnel: TunnelDesiredState,
+    created: Instant,
+    config: Arc<rustls::ClientConfig>,
+}
+
+pub fn shared_config(tunnel: &TunnelDesiredState) -> Result<Arc<rustls::ClientConfig>> {
+    static CACHE: Mutex<VecDeque<CachedOrigin>> = Mutex::new(VecDeque::new());
+    let cached = || CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cached()
+        .iter()
+        .find(|e| e.tunnel == *tunnel && e.created.elapsed() < Duration::from_secs(60))
+    {
+        return Ok(entry.config.clone());
+    }
+    let config = Arc::new(client_config(tunnel)?);
+    let mut entries = cached();
+    entries.retain(|entry| {
+        entry.tunnel.tunnel_id != tunnel.tunnel_id
+            && entry.created.elapsed() < Duration::from_secs(60)
+    });
+    entries.truncate(31);
+    entries.push_front(CachedOrigin {
+        tunnel: tunnel.clone(),
+        created: Instant::now(),
+        config: config.clone(),
+    });
+    Ok(config)
+}
 
 pub fn client_config(tunnel: &TunnelDesiredState) -> Result<rustls::ClientConfig> {
     let builder = rustls::ClientConfig::builder();

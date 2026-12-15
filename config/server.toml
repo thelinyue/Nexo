@@ -27,3 +27,4 @@ https_listen = ":443"
 # IPv6 直连证书由 Server 使用 DNS-01 申请，Server 不需要 IPv6。
 acme_directory = "https://acme-v02.api.letsencrypt.org/directory"
 probe_enabled = false # 可选公网 IPv6 探测，仅诊断，不因超时撤销 DNS
+probe_failover = false # 同时开启探测后，连续失败且 IPv4 备用健康时暂撤受管 AAAA；需 Server 自身有稳定 IPv6 出口

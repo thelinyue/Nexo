@@ -88,7 +88,8 @@
 .eye-secondary-grid .eye-card .eye-ranking { padding:0; border:0; box-shadow:none; }.eye-secondary-grid .eye-card .eye-ranking>header { display:none; }
 @media (max-width:900px),(max-height:500px) {
   .eye-scope-controls button,.eye-dashboard .eye-card button { min-width:44px; min-height:44px; }
-  .eye-ranges { flex-wrap:wrap; }
+  .eye-ranges,.eye-status-filters { flex-wrap:wrap; max-width:100%; }
+  .eye-status-filters button { flex:1; }
 }
 @media (max-width:1250px) { .eye-main-grid { grid-template-columns:1.7fr 1.3fr; }.eye-bottom-grid { grid-template-columns:1fr 2fr; }.eye-secondary-grid { grid-template-columns:1fr 1fr; }.eye-secondary-grid>section:last-child { grid-column:1/-1; } }
 @media (max-width:1000px) { .eye-kpis { grid-template-columns:repeat(3,minmax(0,1fr)); }.eye-kpis>section:last-child { grid-column:span 2; }.eye-main-grid { grid-template-columns:1fr 1fr; }.eye-throughput { grid-column:1/-1; }.eye-bottom-grid { grid-template-columns:1fr 1fr; }.eye-stream { grid-column:1/-1; grid-row:1; } }

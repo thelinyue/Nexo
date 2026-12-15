@@ -2,10 +2,37 @@ use super::*;
 
 fn candidate() -> Result<Json<Input>, axum::extract::rejection::JsonRejection> {
     Ok(Json(Input {
+        direct_probe: None,
         relay_ipv4: None,
         management_entry: None,
         public_ips: vec!["203.0.113.1".parse().unwrap()],
     }))
+}
+
+#[tokio::test]
+async fn direct_probe_requires_explicit_opt_in_and_survives_legacy_edits() {
+    let (state, headers) = crate::tests::domain_fixture();
+    let save = |enabled, failover| {
+        let mut input = candidate().unwrap();
+        input.direct_probe = Some(DirectProbe { enabled, failover });
+        update(State(state.clone()), headers.clone(), Ok(input))
+    };
+    assert_eq!(
+        save(false, true).await.unwrap_err().status,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!direct_probe(&state).failover);
+    let response = save(true, true).await.unwrap();
+    assert!(response.direct_probe.failover);
+    let _ = update(State(state.clone()), headers.clone(), candidate())
+        .await
+        .unwrap();
+    assert_eq!(
+        load(&state.db.lock().unwrap()).unwrap().direct_probe,
+        Some(response.direct_probe)
+    );
+    let _ = save(false, false).await.unwrap();
+    assert!(!direct_probe(&state).enabled);
 }
 
 #[tokio::test]
@@ -103,6 +130,7 @@ async fn commit_before_publish_preserves_limits_and_requires_admin_csrf() {
         .allow("login:test".into(), 1, crate::unix_now()));
     state.db.lock().unwrap().execute_batch("CREATE TRIGGER deny_settings BEFORE UPDATE ON server_settings BEGIN SELECT RAISE(ABORT,'test write failure'); END;").unwrap();
     let input = Ok(Json(Input {
+        direct_probe: None,
         relay_ipv4: None,
         management_entry: None,
         public_ips: vec![],
@@ -169,6 +197,7 @@ async fn http_can_configure_management_with_conflict_and_ownership_checks() {
     headers.insert("origin", "http://192.0.2.1:8280".parse().unwrap());
     let entry = || {
         Ok(Json(Input {
+            direct_probe: None,
             relay_ipv4: None,
             management_entry: Some(ManagementEntry {
                 domain_id: domain.id.clone(),
@@ -273,6 +302,7 @@ async fn manual_relay_ipv4_persists_overrides_toml_and_rejects_invalid_input() {
     );
     let input = |address: Option<&str>| {
         Ok(Json(Input {
+            direct_probe: None,
             management_entry: None,
             public_ips: vec!["2001:4860::1".parse().unwrap()],
             relay_ipv4: address.map(str::to_owned),

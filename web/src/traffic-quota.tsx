@@ -12,7 +12,7 @@ const calendarDate = (at: number) => new Date(at * 1000).toLocaleString("zh-CN",
 
 /** 额度独立于可重置统计，单用户组件随筛选重新挂载，迟到结果不能串用。 */
 export function QuotaSummary({ active, admin, userId }: { active: boolean; admin: boolean; userId?: string }) {
-  const resource = useResource(() => request<Quota>(admin ? `/api/v1/admin/traffic/quota?user_id=${encodeURIComponent(userId!)}` : "/api/v1/traffic/quota"), active);
+  const resource = useResource(signal => request<Quota>(admin ? `/api/v1/admin/traffic/quota?user_id=${encodeURIComponent(userId!)}` : "/api/v1/traffic/quota", { signal }), active, 30000);
   const data = resource.data;
   return <section className="traffic-quota" aria-label="本月流量额度" data-exhausted={data?.exhausted}>
     <div className="quota-heading"><h3>本月流量额度</h3>{data && <span>{data.monthly_limit_bytes === null ? "未设置限制" : `已用 ${bytes(data.used_bytes)} / ${bytes(data.monthly_limit_bytes)}`}</span>}</div>
@@ -27,7 +27,7 @@ export function QuotaSummary({ active, admin, userId }: { active: boolean; admin
 /** 仅管理员修改额度；草稿与轮询状态分离，失败保留输入，停流操作在提交前明确说明。 */
 export function QuotaForm({ user, csrf, onClose, onSaved }: { user: { id: string; username: string }; csrf?: string | null; onClose: () => void; onSaved: () => void }) {
   const path = `/api/v1/admin/traffic/quota?user_id=${encodeURIComponent(user.id)}`;
-  const resource = useResource(() => request<Quota>(path), true, true, true);
+  const resource = useResource(signal => request<Quota>(path, { signal }), true, true, true);
   const [mode, setMode] = useState<"unlimited" | "limited" | null>(null);
   const [amount, setAmount] = useState(""); const [busy, setBusy] = useState(false); const [error, setError] = useState<string | null>(null);
   useEffect(() => { if (resource.data && mode === null) { setMode(resource.data.monthly_limit_bytes === null ? "unlimited" : "limited"); setAmount(resource.data.monthly_limit_bytes === null ? "" : String(resource.data.monthly_limit_bytes / 1024 ** 3)); } }, [resource.data, mode]);

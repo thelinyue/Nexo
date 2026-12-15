@@ -11,7 +11,10 @@ type AccessKey = { token: string; created_at: number; updated_at: number };
 export function AgentEnrollment({ csrf, onClose, onCreated }: { csrf?: string | null; onClose: () => void; onCreated: () => Promise<void> }) {
   const request = useApi();
   const credential = useResource(() => request<AccessKey>("/api/v1/agent-access-key", { method: "POST" }, csrf), true, false);
-  const devices = useResource(() => request<Device[]>("/api/v1/devices"), true, true, true);
+  const devices = useResource(signal => request<Device[]>("/api/v1/devices", { signal }), true, true, true);
+  const [known, setKnown] = useState<Set<string> | null>(null);
+  useEffect(() => { if (devices.data && !known) setKnown(new Set(devices.data.map(item => item.id))); }, [devices.data, known]);
+  const joined = devices.data?.find(item => known && !known.has(item.id));
   const [serverUrl, setServerUrl] = useState(window.location.origin);
   const [name, setName] = useState("");
   const [method, setMethod] = useState<DeploymentMethod>("compose");
@@ -47,6 +50,7 @@ export function AgentEnrollment({ csrf, onClose, onCreated }: { csrf?: string | 
         {deployment.content && <CopyButton value={deployment.content} label={`复制 ${deploymentName}`} />}
         {deployment.content && <details className="agent-command"><summary>查看 {deploymentName}</summary><pre tabIndex={0} aria-label={deploymentName}><code>{deployment.content}</code></pre></details>}
         <section className="enrollment-progress" aria-label="最近接入设备"><h3>最近接入</h3>
+          {joined && <p role="status">{joined.name} 已接入，可在设备页查看详情。</p>}
           <Notice error={devices.error} onRetry={() => void devices.reload()} />
           {!devices.data ? <p>正在读取设备…</p> : !recent.length ? <p>等待设备连接，启动后会自动接入。</p> : <ul className="recent-agents">{recent.map(device => <li key={device.id}><div><strong>{device.name}</strong><small title={device.id}>{device.id.slice(0, 8)}</small></div><Status kind="agent" value={device.status} /></li>)}</ul>}
         </section>

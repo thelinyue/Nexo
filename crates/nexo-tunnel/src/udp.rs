@@ -56,7 +56,7 @@ fn transport() -> Arc<quinn::TransportConfig> {
 }
 pub fn server_config(tls: &rustls::ServerConfig) -> Result<quinn::ServerConfig> {
     let mut tls = tls.clone();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![ALPN.to_vec(), crate::reliable::ALPN.to_vec()];
     tls.max_early_data_size = 0;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));

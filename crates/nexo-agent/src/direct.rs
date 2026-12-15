@@ -217,7 +217,7 @@ impl Forwarder {
                     Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
                     incoming=listener.accept(),if tasks.len()<128=>{
                         let Ok((mut socket,_))=incoming else {break;};let tunnel=tunnel.clone();
-                        tasks.spawn(async move {if let Ok(mut origin)=connect_origin(&tunnel).await {let _=tokio::io::copy_bidirectional(&mut socket,&mut origin).await;}});
+                        tasks.spawn(async move {if let Ok(mut origin)=connect_origin(&tunnel).await {let _=nexo_tunnel::transfer::copy(&mut socket,&mut origin,true).await;}});
                     }
                 }
             }

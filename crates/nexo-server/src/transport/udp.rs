@@ -2,7 +2,7 @@
 use super::*;
 use nexo_tunnel::udp::{self, Packet, Peer, IDLE, MAX_PAYLOAD, MAX_SESSIONS};
 use std::net::SocketAddr;
-use tokio::{io::AsyncReadExt, net::UdpSocket};
+use tokio::{io::AsyncReadExt, net::UdpSocket, sync::Semaphore};
 
 pub async fn serve(state: AppState) -> Result<()> {
     let address = state.config.udp_addr;
@@ -24,9 +24,20 @@ pub async fn serve(state: AppState) -> Result<()> {
                 let state=state.clone();tasks.spawn(async move {
                     let result=async {
                         let connection=tokio::time::timeout(Duration::from_secs(10),incoming).await??;
-                        drop(permit);
                         let identity=connection.peer_identity().context("UDP 连接缺少设备证书")?.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().map_err(|_|anyhow::anyhow!("UDP 身份类型无效"))?;
                         let certificate=identity.first().context("UDP 设备证书为空")?;
+                        if nexo_tunnel::reliable::negotiated(&connection) {
+                            let hello=nexo_tunnel::reliable::hello(&connection).await?;
+                            let pool={
+                                let connections=state.tunnel_runtime.connections.lock().await;
+                                let (device,_)=authenticated_certificate(&state,certificate.as_ref())?;
+                                anyhow::ensure!(connections.control.get(&device).is_some_and(|s|!s.cancel.is_cancelled()),"可靠流缺少控制会话");
+                                connections.data.get(&device).filter(|p|p.matches(Some(hello.group))).cloned().context("可靠流所属会话已失效")?
+                            };
+                            drop(permit);
+                            return pool.reliable.serve(connection,hello,&pool.cancel).await;
+                        }
+                        drop(permit);
                         let peer=Peer::new(connection);
                         let device={
                             let mut connections=state.tunnel_runtime.connections.lock().await;

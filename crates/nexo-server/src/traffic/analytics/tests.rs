@@ -246,6 +246,50 @@ fn live_window_excludes_old_requests_from_totals_rankings_and_distributions() {
 }
 
 #[tokio::test]
+async fn wal_analytics_reads_a_committed_snapshot_and_enforces_scope() {
+    let (mut state, headers) = fixture();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("test.db");
+    let now = unix_now();
+    ingest(
+        &state,
+        &Batch {
+            events: vec![event("web", now - 5, 200), event("private", now - 5, 200)],
+            dropped: 0,
+        },
+        "local",
+        None,
+    )
+    .unwrap();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;BEGIN IMMEDIATE;DELETE FROM analytics_events;")
+        .unwrap();
+    state.db = Arc::new(Mutex::new(Connection::open(&path).unwrap()));
+    Arc::get_mut(&mut state.tunnel_runtime)
+        .unwrap()
+        .analytics_reader = Some(path);
+    let f = Filter {
+        range: Some("1h".into()),
+        ..Default::default()
+    };
+    let own = query(state.clone(), headers.clone(), f.clone(), false, None)
+        .await
+        .unwrap();
+    assert_eq!(own.0["totals"]["requests"], 1);
+    db.execute_batch("COMMIT").unwrap();
+    let next = query(state, headers, f, false, Some("request"))
+        .await
+        .unwrap();
+    assert_eq!(next.0["items"], json!([]));
+}
+
+#[tokio::test]
 async fn no_traffic_heartbeat_is_ready_and_cleanup_preserves_aggregates() {
     let (state, headers) = fixture();
     collect(&state).await.unwrap();

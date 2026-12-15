@@ -28,6 +28,25 @@ pub fn migrate(db: &Connection) -> Result<()> {
       CREATE TABLE IF NOT EXISTS direct_services(service_id TEXT PRIMARY KEY REFERENCES tunnels(id) ON DELETE CASCADE,revision INTEGER NOT NULL,ready INTEGER NOT NULL DEFAULT 0,error TEXT,dns_error TEXT,published_address TEXT,reported_at INTEGER NOT NULL DEFAULT 0,probe_status TEXT NOT NULL DEFAULT 'unverified',probe_error TEXT,probed_at INTEGER);
       CREATE TABLE IF NOT EXISTS direct_certificates(service_id TEXT PRIMARY KEY REFERENCES tunnels(id) ON DELETE CASCADE,device_id TEXT NOT NULL,hostname TEXT NOT NULL,csr TEXT NOT NULL,chain TEXT,expires_at INTEGER,renew_at INTEGER,order_url TEXT,next_retry_at INTEGER NOT NULL DEFAULT 0,error TEXT);
       CREATE TABLE IF NOT EXISTS direct_dns_records(service_id TEXT NOT NULL,domain_id TEXT NOT NULL,hostname TEXT NOT NULL,kind TEXT NOT NULL,original TEXT,written TEXT,intended TEXT NOT NULL,PRIMARY KEY(service_id,hostname,kind));")?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS direct_probe_settings(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL,failover INTEGER NOT NULL CHECK(failover<=enabled))")?;
+    for column in ["probe_streak", "probe_fallback", "fallback_active"] {
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('direct_services') WHERE name=?1)",
+            [column],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.execute(
+                &format!(
+                    "ALTER TABLE direct_services ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                ),
+                [],
+            )?;
+        }
+    }
+    tx.execute_batch("DROP TRIGGER IF EXISTS direct_reset_probe;
+        CREATE TRIGGER direct_reset_probe AFTER UPDATE OF revision,ready ON direct_services
+        WHEN NEW.ready=0 OR NEW.revision!=OLD.revision BEGIN
+        UPDATE direct_services SET probe_streak=0,probe_fallback=0,fallback_active=0,probed_at=NULL,probe_error=NULL,probe_status='unverified' WHERE service_id=NEW.service_id; END;")?;
     tx.commit()?;
     Ok(())
 }
@@ -97,21 +116,38 @@ pub fn service(state: &AppState, device: &str, id: &str, revision: i64) -> Resul
         .db
         .lock()
         .map_err(|_| anyhow::anyhow!("数据库锁不可用"))?;
-    let (host,port,address): (String,u16,Option<String>) = db.query_row("SELECT t.hostname||'.'||p.domain,t.https_port,a.selected_address FROM tunnels t JOIN devices d ON d.id=t.device_id AND d.tenant_id=t.tenant_id AND d.status='online' JOIN tenants w ON w.id=t.tenant_id AND w.enabled=1 JOIN public_domains p ON p.id=t.public_domain_id AND p.tenant_id=t.tenant_id JOIN domain_settings s ON s.domain_id=p.id JOIN direct_agents a ON a.device_id=d.id WHERE t.id=?1 AND t.device_id=?2 AND t.apply_revision=?3 AND t.enabled=1 AND t.deleted_at IS NULL AND t.ipv6_direct_enabled=1 AND t.protocol='https' AND t.service_mode='tunnel' AND t.lan_redirect_enabled=0 AND p.https_enabled=1 AND s.verified=1 AND s.certificate_mode='cloudflare_dns' AND s.credential_file IS NOT NULL AND a.last_seen>?4",params![id,device,revision,unix_now()-45],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).context("直连服务不存在、已变更或无权访问")?;
-    let address = address.context("设备尚无可用公网 IPv6 地址，等待自动检测")?;
-    anyhow::ensure!(public_address(&address), "设备 IPv6 地址无效");
-    drop(db);
-    let tunnel = desired_tunnels(state, device)?
-        .into_iter()
-        .find(|t| t.tunnel_id == id && t.revision == revision && t.enabled)
-        .context("服务配置已撤销")?;
+    lookup(&db, device, id, revision)
+}
+
+// 地址、证书归属与目标取自同一 SQLite 快照；单服务鉴权与设备批量同步共用相同条件。
+const DIRECT_QUERY:&str="SELECT t.id,t.protocol,t.local_address,t.local_port,t.hostname,t.origin_protocol,t.origin_tls_server_name,t.origin_tls_verification,t.origin_ca_pem,t.apply_revision,t.enabled,
+    t.hostname||'.'||p.domain,t.https_port,a.selected_address
+    FROM tunnels t JOIN devices d ON d.id=t.device_id AND d.tenant_id=t.tenant_id AND d.status='online'
+    JOIN tenants w ON w.id=t.tenant_id AND w.enabled=1 JOIN public_domains p ON p.id=t.public_domain_id AND p.tenant_id=t.tenant_id
+    JOIN domain_settings s ON s.domain_id=p.id JOIN direct_agents a ON a.device_id=d.id
+    WHERE t.device_id=?1 AND a.last_seen>?2 AND a.selected_address IS NOT NULL AND t.enabled=1 AND t.deleted_at IS NULL
+    AND t.ipv6_direct_enabled=1 AND t.protocol='https' AND t.service_mode='tunnel' AND t.lan_redirect_enabled=0
+    AND p.https_enabled=1 AND s.verified=1 AND s.certificate_mode='cloudflare_dns' AND s.credential_file IS NOT NULL";
+
+fn direct_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Service> {
     Ok(Service {
-        tunnel,
-        hostname: host,
-        port,
-        ipv6: address,
+        tunnel: desired_row(row)?,
+        hostname: row.get(11)?,
+        port: row.get(12)?,
+        ipv6: row.get(13)?,
         domain_certificate: true,
     })
+}
+
+fn lookup(db: &Connection, device: &str, id: &str, revision: i64) -> Result<Service> {
+    let svc = db
+        .prepare_cached(&format!(
+            "{DIRECT_QUERY} AND t.id=?3 AND t.apply_revision=?4"
+        ))?
+        .query_row(params![device, unix_now() - 45, id, revision], direct_row)
+        .context("直连服务不存在、地址失效、配置已变更或无权访问")?;
+    anyhow::ensure!(public_address(&svc.ipv6), "设备 IPv6 地址无效");
+    Ok(svc)
 }
 
 fn sync(
@@ -157,13 +193,13 @@ fn sync(
         for report in reports {
             tx.execute("INSERT INTO direct_services(service_id,revision,ready,error,reported_at) SELECT id,?2,?3,?4,?5 FROM tunnels WHERE id=?1 AND device_id=?6 AND apply_revision=?2 AND ipv6_direct_enabled=1 AND deleted_at IS NULL ON CONFLICT(service_id) DO UPDATE SET probe_status=CASE WHEN direct_services.revision!=excluded.revision OR excluded.ready=0 THEN 'unverified' ELSE direct_services.probe_status END,revision=excluded.revision,ready=excluded.ready,error=excluded.error,reported_at=excluded.reported_at",params![report.service_id,report.revision,report.ready && selected.as_deref()==Some(report.address.as_str()),report.error.map(|e|e.chars().take(512).collect::<String>()),unix_now(),device])?;
         }
+        let services = tx
+            .prepare_cached(DIRECT_QUERY)?
+            .query_map(params![device, unix_now() - 45], direct_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;
+        Ok(services)
     }
-    let desired = desired_tunnels(state, device)?;
-    Ok(desired
-        .iter()
-        .filter_map(|t| service(state, device, &t.tunnel_id, t.revision).ok())
-        .collect())
 }
 
 /// 专用 ALPN 上允许 Agent 主动开管理流；每条流再次检查身份，不能访问数据面。
@@ -318,16 +354,36 @@ pub async fn select(
     addresses(State(state), headers, Path(device)).await
 }
 
-pub fn status(db: &Connection, id: &str) -> serde_json::Value {
-    db.query_row("SELECT t.ipv6_direct_enabled AND t.enabled AND t.deleted_at IS NULL AND EXISTS(SELECT 1 FROM tenants WHERE id=t.tenant_id AND enabled=1),a.selected_address,a.last_seen,s.ready,s.error,s.dns_error,s.published_address,c.expires_at,c.error,s.revision=t.apply_revision AND s.reported_at>strftime('%s','now')-45,s.probe_status,s.probe_error FROM tunnels t LEFT JOIN direct_agents a ON a.device_id=t.device_id LEFT JOIN direct_services s ON s.service_id=t.id LEFT JOIN direct_certificates c ON c.service_id=t.id WHERE t.id=?1",[id],|r| {
+pub fn statuses(
+    db: &Connection,
+    tenant: &str,
+    only: Option<&str>,
+) -> rusqlite::Result<std::collections::HashMap<String, serde_json::Value>> {
+    let mut q=db.prepare("SELECT t.ipv6_direct_enabled AND t.enabled AND t.deleted_at IS NULL AND EXISTS(SELECT 1 FROM tenants WHERE id=t.tenant_id AND enabled=1),a.selected_address,a.last_seen,s.ready,s.error,s.dns_error,s.published_address,c.expires_at,c.error,s.revision=t.apply_revision AND s.reported_at>strftime('%s','now')-45,s.probe_status,s.probe_error,t.id,s.fallback_active,s.probed_at FROM tunnels t LEFT JOIN direct_agents a ON a.device_id=t.device_id LEFT JOIN direct_services s ON s.service_id=t.id LEFT JOIN direct_certificates c ON c.service_id=t.id WHERE t.tenant_id=?1 AND t.deleted_at IS NULL AND (?2 IS NULL OR t.id=?2)")?;
+    let rows=q.query_map(params![tenant,only],|r| {
         let enabled: bool = r.get(0)?;
         let address: Option<String> = r.get(1)?;
         let online = r.get::<_,Option<i64>>(2)?.is_some_and(|v|v>unix_now()-45);
         let ready = enabled && online && r.get::<_,Option<bool>>(3)?==Some(true) && r.get::<_,Option<bool>>(9)?==Some(true);
         let expiry: Option<i64> = r.get(7)?;
         let published: Option<String> = r.get(6)?;
-        Ok(serde_json::json!({"status":if !enabled {"disabled"} else if !online {"offline"} else if address.is_none() {"address_required"} else if ready && r.get::<_,Option<String>>(5)?.is_none() && published==address && expiry.is_some_and(|e|e>unix_now()) {"configured"} else {"pending"},"address":address,"ready":ready,"error":r.get::<_,Option<String>>(4)?,"dns_error":r.get::<_,Option<String>>(5)?,"published_address":published,"certificate_expires_at":expiry,"certificate_error":r.get::<_,Option<String>>(8)?,"public_reachability":r.get::<_,Option<String>>(10)?.unwrap_or_else(||"unverified".into()),"probe_error":r.get::<_,Option<String>>(11)?}))
-    }).unwrap_or_else(|_|serde_json::json!({"status":"pending"}))
+        let fresh=ready && r.get::<_,Option<i64>>(14)?.is_some_and(|t|t>unix_now()-90);
+        let fallback=ready && r.get::<_,Option<bool>>(13)?.unwrap_or(false);
+        Ok((r.get(12)?,serde_json::json!({"status":if !enabled {"disabled"} else if !online {"offline"} else if address.is_none() {"address_required"} else if fallback {"fallback"} else if ready && r.get::<_,Option<String>>(5)?.is_none() && published==address && expiry.is_some_and(|e|e>unix_now()) {"configured"} else {"pending"},"address":address,"ready":ready,"error":r.get::<_,Option<String>>(4)?,"dns_error":r.get::<_,Option<String>>(5)?,"published_address":published,"certificate_expires_at":expiry,"certificate_error":r.get::<_,Option<String>>(8)?,"public_reachability":r.get::<_,Option<String>>(10)?.filter(|_|fresh).unwrap_or_else(||"unverified".into()),"probe_error":r.get::<_,Option<String>>(11)?.filter(|_|fresh)})))
+    })?;
+    rows.collect()
+}
+#[cfg(test)]
+pub fn status(db: &Connection, id: &str) -> serde_json::Value {
+    let tenant: String = db
+        .query_row("SELECT tenant_id FROM tunnels WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    statuses(db, &tenant, Some(id))
+        .unwrap()
+        .remove(id)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -22,6 +22,8 @@
 .service-list .application-status { position:absolute; top:-6px; right:-6px; display:flex; align-items:center; justify-content:center; width:24px; height:24px; padding:0; border:2px solid var(--bg); border-radius:50%; background:var(--surface-raised); color:var(--secondary); pointer-events:auto; }
 .service-list .application-status.failed { background:var(--danger-soft); color:var(--danger); }
 .service-list .application-status.working { background:var(--warning-soft); color:var(--warning); }
+.service-list .application-status { cursor:pointer; }
+.service-list .service-name:focus-visible,.service-list .service-name:active { background:var(--surface-raised); }
 .application-launch>.check { position:absolute; top:-16px; left:-16px; z-index:1; margin:0; cursor:pointer; }
 .application-launch>.check input { appearance:none; -webkit-appearance:none; width:22px; height:22px; min-height:22px; margin:0; padding:0; border:1.5px solid var(--secondary); border-radius:50%; background:var(--surface); cursor:inherit; }
 .application-launch>.check input:checked { border-color:var(--primary); background:var(--primary); }

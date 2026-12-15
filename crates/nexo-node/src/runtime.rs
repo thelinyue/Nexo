@@ -26,7 +26,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, watch, Mutex as AsyncMutex},
     task::JoinSet,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -51,27 +51,23 @@ struct Open {
     service: wire::Service,
     socket: TcpStream,
     cancel: CancellationToken,
-    permit: OwnedSemaphorePermit,
+    permit: nexo_tunnel::lanes::Permit,
 }
 #[derive(Clone)]
 struct Session {
     public_ipv4: Option<Ipv4Addr>,
-    sender: mpsc::Sender<Open>,
-    cancel: CancellationToken,
-    permits: Arc<Semaphore>,
+    pool: Arc<nexo_tunnel::lanes::Pool<Open>>,
 }
 impl Session {
     async fn open(&self, service: &wire::Service, socket: TcpStream, cancel: &CancellationToken) {
-        if let Some(permit) =
-            nexo_tunnel::reserve_forwarding_slot(self.permits.clone(), cancel, &self.cancel).await
-        {
-            let _ = self.sender.try_send(Open {
+        self.pool
+            .send(cancel, |permit| Open {
                 service: service.clone(),
                 socket,
                 cancel: cancel.clone(),
                 permit,
-            });
-        }
+            })
+            .await;
     }
 }
 /// 所有监听和会话受同一个快照约束；更新配置会取消旧服务的已有连接。
@@ -82,14 +78,13 @@ struct Runtime {
     connections: Arc<AtomicU64>,
     health: AsyncMutex<Vec<wire::ServiceHealth>>,
     access: AsyncMutex<Option<mpsc::Sender<Access>>>,
-    usage: AsyncMutex<Option<mpsc::UnboundedSender<wire::Request>>>,
     configured: AtomicBool,
     stop: CancellationToken,
     caddy: AsyncMutex<Option<Arc<CaddySupervisor>>>,
 }
 struct Access {
     request: wire::Request,
-    reply: tokio::sync::oneshot::Sender<wire::Response>,
+    reply: budget::Reply,
 }
 struct Listener {
     service: wire::Service,
@@ -178,7 +173,6 @@ pub async fn run(
         connections: Default::default(),
         health: Default::default(),
         access: Default::default(),
-        usage: Default::default(),
         configured: AtomicBool::new(false),
         stop: CancellationToken::new(),
         caddy: Default::default(),
@@ -243,7 +237,6 @@ async fn control(runtime: Arc<Runtime>, identity: Arc<NodeIdentity>) -> Result<(
         runtime.configured.store(false, Ordering::Release);
         runtime.snapshot.send_replace(Snapshot::default());
         *runtime.access.lock().await = None;
-        *runtime.usage.lock().await = None;
         if let Err(error) = result {
             tracing::warn!("节点管理连接中断，将重新连接：{error:#}");
         }
@@ -278,7 +271,6 @@ async fn control_session(runtime: &Arc<Runtime>, saved: &NodeIdentity) -> Result
     let (sender, mut access) = mpsc::channel::<Access>(32);
     *runtime.access.lock().await = Some(sender);
     let (usage_sender, mut usage) = mpsc::unbounded_channel();
-    *runtime.usage.lock().await = Some(usage_sender);
     let mut requests = HashMap::new();
     let mut sequence = 0u64;
     let mut pending_analytics = None;
@@ -292,8 +284,8 @@ async fn control_session(runtime: &Arc<Runtime>, saved: &NodeIdentity) -> Result
             Some(mut call)=access.recv()=>{
                 sequence=sequence.wrapping_add(1);
                 match &mut call.request {wire::Request::Access{request_id,..}|wire::Request::Budget{request_id,..}=>*request_id=sequence,_=>{}}
-                requests.retain(|_,reply:&mut tokio::sync::oneshot::Sender<wire::Response>|!reply.is_closed());
-                if requests.len()>=64{continue;}
+                requests.retain(|_,reply:&mut budget::Reply|!reply.closed());
+                if call.reply.closed() || requests.len()>=64{continue;}
                 tokio::time::timeout_at(deadline.deadline(), identity::write_message(&mut write,&call.request)).await.context("节点管理通道发送超时，停止转发")??;
                 requests.insert(sequence,call.reply);
             },
@@ -331,7 +323,7 @@ async fn control_session(runtime: &Arc<Runtime>, saved: &NodeIdentity) -> Result
                         if let Some(command)=command{submit_update(command)?;}
                         runtime.snapshot.send_if_modified(|old|if *old!=snapshot{runtime.configured.store(false,Ordering::Release);*old=snapshot;true}else{false});},
                     wire::Response::Error{message}=>anyhow::bail!("控制器拒绝：{message}"),
-                    response@wire::Response::Access{request_id,..}|response@wire::Response::Budget{request_id,..}=>{if let Some(reply)=requests.remove(&request_id){let _=reply.send(response);}},
+                    response@wire::Response::Access{request_id,..}|response@wire::Response::Budget{request_id,..}=>budget::deliver(requests.remove(&request_id),response,&usage_sender),
                 }
             }
         }
@@ -342,20 +334,90 @@ async fn data(runtime: Arc<Runtime>, saved: Arc<NodeIdentity>) -> Result<()> {
         .await
         .context("节点数据端口被占用")?;
     let mut config = identity::node_server_config(&saved.ca, &saved.certificate, &saved.key)?;
-    Arc::make_mut(&mut config).alpn_protocols = vec![nexo_tunnel::compression::ALPN.to_vec()];
-    let acceptor = TlsAcceptor::from(config);
+    let mut endpoint = quic_endpoint(&config, saved.data_port);
+    let permits = Arc::new(tokio::sync::Semaphore::new(64));
+    Arc::make_mut(&mut config).alpn_protocols = vec![
+        nexo_tunnel::reliable::POOL_ALPN.to_vec(),
+        nexo_tunnel::lanes::ALPN.to_vec(),
+        nexo_tunnel::compression::ALPN.to_vec(),
+    ];
+    let acceptor = TlsAcceptor::from(config.clone());
     let mut tasks = JoinSet::new();
     let mut snapshot = runtime.snapshot.subscribe();
     loop {
         tokio::select! {
             change=snapshot.changed()=>{
                 change?;let port=snapshot.borrow_and_update().data_port;
-                if port!=0 && port!=listener.local_addr()?.port(){listener=TcpListener::bind(("0.0.0.0",port)).await.context("新的节点数据端口被占用")?;}
+                if port!=0 && port!=listener.local_addr()?.port(){
+                    listener=TcpListener::bind(("0.0.0.0",port)).await.context("新的节点数据端口被占用")?;
+                    if let Some(old)=endpoint.take(){old.close(0u32.into(),b"port changed");}
+                    endpoint=quic_endpoint(&config,port);
+                }
+            },
+            Some(incoming)=async {endpoint.as_ref()?.accept().await},if endpoint.is_some()=>{
+                let Ok(permit)=permits.clone().try_acquire_owned() else {incoming.refuse();continue;};
+                let runtime=runtime.clone();
+                tasks.spawn(async move {
+                    if let Err(error)=reliable_session(runtime,incoming,permit).await {tracing::debug!("节点 QUIC 会话结束：{error:#}");}
+                });
             },
             Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
             incoming=listener.accept()=>{
                 let (socket,_)=incoming?;let acceptor=acceptor.clone();let runtime=runtime.clone();
                 tasks.spawn(async move{if let Err(error)=data_session(runtime,acceptor,socket).await{tracing::debug!("节点设备连接结束：{error:#}");}});
+            }
+        }
+    }
+}
+fn quic_endpoint(config: &rustls::ServerConfig, port: u16) -> Option<quinn::Endpoint> {
+    let result = nexo_tunnel::reliable::node_config(config)
+        .and_then(|cfg| Ok(quinn::Endpoint::server(cfg, ([0, 0, 0, 0], port).into())?));
+    match result {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            tracing::warn!("节点 UDP {port} 不可用，继续使用 TCP：{error:#}");
+            None
+        }
+    }
+}
+
+async fn reliable_session(
+    runtime: Arc<Runtime>,
+    incoming: quinn::Incoming,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<()> {
+    let c = tokio::time::timeout(Duration::from_secs(10), incoming).await??;
+    anyhow::ensure!(nexo_tunnel::reliable::negotiated(&c), "未协商 QUIC 可靠流");
+    let certs = c
+        .peer_identity()
+        .and_then(|v| {
+            v.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                .ok()
+        })
+        .context("缺少节点设备证书")?;
+    let cert = certs.first().context("设备证书为空")?;
+    let hello = nexo_tunnel::reliable::hello(&c).await?;
+    drop(permit);
+    let mut snapshot = runtime.snapshot.subscribe();
+    let device = agent_for(&snapshot.borrow(), cert.as_ref()).context("设备未获节点授权")?;
+    let pool = runtime
+        .sessions
+        .lock()
+        .await
+        .get(&device)
+        .filter(|s| s.pool.matches(Some(hello.group)))
+        .context("节点可靠流所属会话已失效")?
+        .pool
+        .clone();
+    let path = pool.reliable.serve(c.clone(), hello, &pool.cancel);
+    tokio::pin!(path);
+    loop {
+        tokio::select! {
+            result=&mut path=>return result,
+            changed=snapshot.changed()=>{
+                if changed.is_err() || agent_for(&snapshot.borrow(),cert.as_ref()).as_ref()!=Some(&device){
+                    c.close(0u32.into(),b"revoked");return Ok(());
+                }
             }
         }
     }
@@ -382,9 +444,13 @@ async fn data_session(
         std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped(),
     };
     nexo_tunnel::configure_tunnel_tcp_keepalive(&socket)?;
-    let stream = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await??;
+    socket.set_nodelay(true)?;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await??;
+    let pooled = nexo_tunnel::reliable::pooled(stream.get_ref().1.alpn_protocol());
     let compression_supported =
-        stream.get_ref().1.alpn_protocol() == Some(nexo_tunnel::compression::ALPN);
+        pooled || stream.get_ref().1.alpn_protocol() == Some(nexo_tunnel::compression::ALPN);
+    let (group, lane) = nexo_tunnel::lanes::hello(&mut stream, pooled).await?;
     let cert = stream
         .get_ref()
         .1
@@ -396,23 +462,30 @@ async fn data_session(
     let mut snapshot = runtime.snapshot.subscribe();
     let device = agent_for(&snapshot.borrow(), &cert).context("设备未获此节点授权")?;
     let (sender, mut receiver) = mpsc::channel::<Open>(nexo_tunnel::DEFAULT_MAX_STREAMS);
-    let cancel = CancellationToken::new();
-    if let Some(old) = runtime.sessions.lock().await.insert(
-        device.clone(),
-        Session {
-            public_ipv4,
-            sender: sender.clone(),
-            cancel: cancel.clone(),
-            permits: Arc::new(Semaphore::new(nexo_tunnel::FORWARDING_SLOTS)),
-        },
-    ) {
-        old.cancel.cancel();
-    }
+    let (pool, cancel) = {
+        let mut sessions = runtime.sessions.lock().await;
+        if !sessions.get(&device).is_some_and(|s| s.pool.matches(group)) {
+            anyhow::ensure!(lane == 0, "节点额外通道所属会话已失效");
+            let pool = Arc::new(nexo_tunnel::lanes::Pool::new(
+                group,
+                runtime.stop.child_token(),
+            ));
+            if let Some(old) = sessions.insert(device.clone(), Session { public_ipv4, pool }) {
+                old.pool.cancel.cancel();
+            }
+        }
+        let pool = sessions[&device].pool.clone();
+        let stop = pool.attach(lane, sender.clone());
+        (pool, stop)
+    };
+    let mut idle = tokio::time::interval(Duration::from_secs(60));
+    idle.tick().await;
     let mut connection = nexo_tunnel::yamux_connection(stream, yamux::Mode::Server);
     let mut copies = JoinSet::new();
     let result:Result<()>=async{loop{tokio::select!{
         biased;
         _=cancel.cancelled()=>break,
+        _=idle.tick(),if lane!=0=>{if pool.retire_idle(&sender){break;}},
         changed=snapshot.changed()=>{changed?;anyhow::ensure!(agent_for(&snapshot.borrow(),&cert).as_deref()==Some(&device),"设备授权已撤销");},
         inbound=nexo_tunnel::next_inbound(&mut connection)=>match inbound?{None=>break,Some(stream)=>{
             copies.spawn(async move{
@@ -426,13 +499,14 @@ async fn data_session(
         request=receiver.recv()=>{
             let Some(mut request)=request else{break;};
             if request.cancel.is_cancelled()||!snapshot.borrow().accepting||!snapshot.borrow().services.contains(&request.service){continue;}
-            let stream=tokio::time::timeout(Duration::from_secs(10),nexo_tunnel::new_outbound(&mut connection)).await??;
-            let count=runtime.connections.clone();count.fetch_add(1,Ordering::Relaxed);
+            let (mut stream,owner)=pool.open(&mut connection).await?;
+            let count=runtime.connections.clone();
             let metered_runtime=runtime.clone();
-            copies.spawn(async move{
+            owner.spawn(&mut copies,async move{
                 let _permit = request.permit;
                 struct Count(Arc<AtomicU64>);impl Drop for Count{fn drop(&mut self){self.0.fetch_sub(1,Ordering::Relaxed);}}
-                let _count=Count(count);let mut stream=nexo_tunnel::into_tokio_io(stream);
+                count.fetch_add(1,Ordering::Relaxed);
+                let _count=Count(count);
                 let transfer=async{
                     let mut header = LogicalStreamHeader::new(&request.service.id, Uuid::new_v4().to_string(), request.service.revision)?;
                     header.compressed = compression_supported && request.service.compression_enabled;
@@ -450,7 +524,7 @@ async fn data_session(
     let mut sessions = runtime.sessions.lock().await;
     if sessions
         .get(&device)
-        .is_some_and(|v| v.sender.same_channel(&sender))
+        .is_some_and(|v| Arc::ptr_eq(&v.pool, &pool) && pool.detach(&sender))
     {
         sessions.remove(&device);
     }
@@ -794,7 +868,7 @@ async fn access_request(
                     headers,
                     body,
                 },
-                reply,
+                reply: budget::Reply::Access(reply),
             })
             .map_err(|_| anyhow::anyhow!("认证请求繁忙"))?;
         let wire::Response::Access {

@@ -52,7 +52,7 @@ Agent 的 `server_url` 是 HTTP/HTTPS API 地址；控制与数据始终使用�
 | 内容 | 位置 |
 | --- | --- |
 | 启动参数 | 数据目录 `server.toml` / `agent.toml` |
-| 页面设置、用户、服务和流量 | Server `nexo.db` |
+| 页面设置、用户、服务和流量 | Server `nexo.db` 及其 SQLite 日志；启用 WAL 后可能同时存在 `nexo.db-wal`、`nexo.db-shm`，请使用本地文件系统，停机后备份整个数据目录 |
 | CA、Server 身份 | Server `transport/identity.json` |
 | Agent 私钥和证书 | Agent `identity.json` |
 | 接入密钥解密材料、域名凭据 | Server `secrets/` |

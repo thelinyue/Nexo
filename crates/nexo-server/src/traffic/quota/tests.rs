@@ -400,6 +400,57 @@ async fn router_enforces_scope_csrf_updates_and_reset_independence() {
 }
 
 #[test]
+fn cleanup_preserves_open_and_recent_grants_and_late_month_totals() {
+    let (state, _) = crate::tests::domain_fixture();
+    let quota = state.tunnel_runtime.quotas.get(&state, "default").unwrap();
+    let now = unix_now();
+    let old = period(now - 180 * 86400).0;
+    {
+        let db = state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO traffic_quota_months VALUES('default',?1,500)",
+            [old],
+        )
+        .unwrap();
+        for (id, at) in [
+            ("open", None),
+            ("recent", Some(now - 10)),
+            ("old", Some(now - 8 * 86400)),
+        ] {
+            db.execute("INSERT INTO relay_budgets(id,device_id,service_id,tenant_id,month,reserved,finished,finished_at) VALUES(?1,'agent','s','default',?2,100,?3,?4)",params![id,old,at.is_some(),at]).unwrap();
+            db.execute("INSERT INTO node_traffic_budgets(id,node_id,service_id,service_revision,quota_revision,month,reserved,finished,finished_at) VALUES(?1,'local','s',1,1,?2,100,?3,?4)",params![id,old,at.is_some(),at]).unwrap();
+        }
+        flush(&db, &[], now).unwrap();
+        for table in ["relay_budgets", "node_traffic_budgets"] {
+            let ids = db
+                .prepare(&format!("SELECT id FROM {table} ORDER BY id"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(ids, ["open", "recent"]);
+        }
+    }
+    for _ in 0..2 {
+        quota
+            .settle_remote(&state, "agent", "open", 10, 20, true)
+            .unwrap();
+    }
+    assert_eq!(quota.view(now).used_bytes, 0);
+    let db = state.db.lock().unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT used_bytes FROM traffic_quota_months WHERE tenant_id='default' AND month=?1",
+            [old],
+            |r| r.get::<_, u64>(0)
+        )
+        .unwrap(),
+        430
+    );
+}
+
+#[test]
 fn remote_reservations_share_local_quota_and_settle_once() {
     let (state, _) = crate::tests::domain_fixture();
     let quota = state.tunnel_runtime.quotas.get(&state, "default").unwrap();

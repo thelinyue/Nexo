@@ -493,33 +493,6 @@ fn summary(state: &AppState, s: &Scope) -> Result<Value, ApiError> {
             }
         }
     }
-    // 旧小时记录只有会话总数。用差额标记未知，避免给历史网段重新推断位置。
-    if total.sessions > 0 {
-        let countries = dims.entry("session_country".into()).or_default();
-        let missing = total.sessions.saturating_sub(countries.values().sum());
-        if missing > 0 {
-            *countries.entry("未知".into()).or_default() += missing;
-        }
-    }
-    let mut breakdown = BTreeMap::<String, Vec<Value>>::new();
-    for (dimension, entries) in dims {
-        let mut entries: Vec<_> = entries.into_iter().collect();
-        entries.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-        // 状态码和延迟分位必须使用完整分布；只裁剪展示型排行。
-        if !matches!(dimension.as_str(), "status" | "latency") {
-            entries.truncate(10);
-        }
-        breakdown.insert(
-            dimension,
-            entries
-                .into_iter()
-                .map(|(label, count)| json!({"label":label,"count":count}))
-                .collect(),
-        );
-    }
-    let breakdown = json!(breakdown);
-    let p95 = percentile(&breakdown, 0.95);
-    let p50 = percentile(&breakdown, 0.5);
     let uv: u64 = if s.step < 3600 {
         db.query_row(&format!("SELECT COUNT(DISTINCT json_extract(a.payload,'$.visitor')) FROM analytics_events a LEFT JOIN tunnels t ON t.id=a.service_id WHERE {} AND a.kind='request' AND a.at>=?5 AND a.at<?6 AND json_extract(a.payload,'$.visitor')!=''",condition(s,true)),params![s.tenant,s.service,s.protocol,s.mode,s.start,s.end],|r|r.get(0)).map_err(db_error)?
     } else {
@@ -533,9 +506,6 @@ fn summary(state: &AppState, s: &Scope) -> Result<Value, ApiError> {
             |r| r.get(0),
         )
         .map_err(db_error)?;
-    let mut services: Vec<_> = services.into_values().collect();
-    services.sort_by_key(|v| std::cmp::Reverse(v["bytes"].as_u64().unwrap_or(0)));
-    services.truncate(10);
     let source_sql="SELECT DISTINCT a.node_id FROM authorized_service_nodes a JOIN tunnels t ON t.id=a.service_id WHERE (?1 IS NULL OR t.tenant_id=?1) AND (?2 IS NULL OR t.id=?2) AND (?3 IS NULL OR t.protocol=?3 OR (t.protocol IN ('http','https') AND ?3='websocket')) AND (?4 IS NULL OR t.service_mode=?4) AND t.deleted_at IS NULL UNION SELECT DISTINCT 'direct:'||t.device_id FROM tunnels t WHERE t.ipv6_direct_enabled=1 AND (?1 IS NULL OR t.tenant_id=?1) AND (?2 IS NULL OR t.id=?2) AND (?3 IS NULL OR ?3 IN ('http','https','websocket')) AND (?4 IS NULL OR t.service_mode=?4) AND t.deleted_at IS NULL";
     let mut expected = db
         .prepare(source_sql)
@@ -596,6 +566,39 @@ fn summary(state: &AppState, s: &Scope) -> Result<Value, ApiError> {
             }
         }
     }
+    let qps:u64=db.query_row(&format!("SELECT COUNT(*) FROM analytics_events a LEFT JOIN tunnels t ON t.id=a.service_id WHERE {} AND a.kind='request' AND a.at>=?5 AND a.at<?6",condition(s,true)),params![s.tenant,s.service,s.protocol,s.mode,unix_now()-60,unix_now()+1],|r|r.get(0)).map_err(db_error)?;
+    // 排序、分位数及图表 JSON 构造不占用全局数据库锁。
+    drop(db);
+    // 旧小时记录只有会话总数。用差额标记未知，避免给历史网段重新推断位置。
+    if total.sessions > 0 {
+        let countries = dims.entry("session_country".into()).or_default();
+        let missing = total.sessions.saturating_sub(countries.values().sum());
+        if missing > 0 {
+            *countries.entry("未知".into()).or_default() += missing;
+        }
+    }
+    let mut breakdown = BTreeMap::<String, Vec<Value>>::new();
+    for (dimension, entries) in dims {
+        let mut entries: Vec<_> = entries.into_iter().collect();
+        entries.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        // 状态码和延迟分位必须使用完整分布；只裁剪展示型排行。
+        if !matches!(dimension.as_str(), "status" | "latency") {
+            entries.truncate(10);
+        }
+        breakdown.insert(
+            dimension,
+            entries
+                .into_iter()
+                .map(|(label, count)| json!({"label":label,"count":count}))
+                .collect(),
+        );
+    }
+    let breakdown = json!(breakdown);
+    let p95 = percentile(&breakdown, 0.95);
+    let p50 = percentile(&breakdown, 0.5);
+    let mut services: Vec<_> = services.into_values().collect();
+    services.sort_by_key(|v| std::cmp::Reverse(v["bytes"].as_u64().unwrap_or(0)));
+    services.truncate(10);
     let slots = if s.step < 60 {
         series.len() as u64
     } else {
@@ -607,7 +610,6 @@ fn summary(state: &AppState, s: &Scope) -> Result<Value, ApiError> {
         0.
     };
     let missing = sources.iter().any(|v| v["status"] != "ready");
-    let qps:u64=db.query_row(&format!("SELECT COUNT(*) FROM analytics_events a LEFT JOIN tunnels t ON t.id=a.service_id WHERE {} AND a.kind='request' AND a.at>=?5 AND a.at<?6",condition(s,true)),params![s.tenant,s.service,s.protocol,s.mode,unix_now()-60,unix_now()+1],|r|r.get(0)).map_err(db_error)?;
     Ok(
         json!({"sampled_at":sampled,"started_at":started,"uptime":state.tunnel_runtime.analytics.uptime(),"geo_available":state.tunnel_runtime.analytics.geo_available(),
         "status":if sampled.is_none(){"collecting"}else if missing{"stale"}else{"ready"},"sources":sources,"dropped":dropped,"lag_seconds":lag_seconds,"coverage_percent":coverage_percent,
@@ -731,7 +733,7 @@ fn details(state: &AppState, s: &Scope, f: &Filter, kind: &str) -> Result<Value,
         (s.end, String::from("~"))
     };
     let sql=format!("SELECT a.payload,a.at,a.id,COALESCE(t.name,'已删除服务'),a.node_id FROM analytics_events a LEFT JOIN tunnels t ON t.id=a.service_id WHERE {} AND a.kind=?7 AND a.at>=?5 AND a.at<?9 AND (a.at<?6 OR (a.at=?6 AND a.id<?8)) ORDER BY a.at DESC,a.id DESC LIMIT 51",condition(s,true));
-    let mut items: Vec<Value> = db
+    let rows: Vec<(String, String, String)> = db
         .prepare(&sql)
         .map_err(db_error)?
         .query_map(
@@ -746,21 +748,25 @@ fn details(state: &AppState, s: &Scope, f: &Filter, kind: &str) -> Result<Value,
                 cursor.1,
                 s.end
             ],
-            |r| {
-                let payload: String = r.get(0)?;
-                let mut v: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-                v["name"] = json!(r.get::<_, String>(3)?);
-                v["node"] = json!(r.get::<_, String>(4)?);
-                if v["country"].as_str().unwrap_or_default().is_empty() {
-                    v["country"] = json!("未知");
-                }
-                v.as_object_mut().map(|v| v.remove("visitor"));
-                Ok(v)
-            },
+            |r| Ok((r.get(0)?, r.get(3)?, r.get(4)?)),
         )
         .map_err(db_error)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db_error)?;
+    drop(db);
+    let mut items: Vec<Value> = rows
+        .into_iter()
+        .map(|(payload, name, node)| {
+            let mut v: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+            v["name"] = json!(name);
+            v["node"] = json!(node);
+            if v["country"].as_str().unwrap_or_default().is_empty() {
+                v["country"] = json!("未知");
+            }
+            v.as_object_mut().map(|v| v.remove("visitor"));
+            v
+        })
+        .collect();
     let next = if items.len() > 50 {
         items.truncate(50);
         items
@@ -771,67 +777,82 @@ fn details(state: &AppState, s: &Scope, f: &Filter, kind: &str) -> Result<Value,
     };
     Ok(json!({"items":items,"next_cursor":next,"retention_days":7}))
 }
+/// 统计读使用单独的 WAL 快照，避免历史扫描占用转发授权和结算的写连接。
+/// 最多两个工作线程、八个排队请求；取消 HTTP 请求后已开始的任务仍占用名额直至结束。
+async fn query(
+    state: AppState,
+    headers: HeaderMap,
+    f: Filter,
+    admin: bool,
+    kind: Option<&'static str>,
+) -> Result<Json<Value>, ApiError> {
+    use tokio::sync::Semaphore;
+    static QUEUE: Semaphore = Semaphore::const_new(10);
+    static READERS: Semaphore = Semaphore::const_new(2);
+    let busy = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "流量分析繁忙，请稍后重试");
+    let queued = QUEUE.try_acquire().map_err(|_| busy())?;
+    let permit = READERS.acquire().await.map_err(|_| busy())?;
+    tokio::task::spawn_blocking(move || {
+        let _guards = (queued, permit);
+        let scope = scope(&state, &headers, &f, admin)?;
+        let mut reader = state;
+        if let Some(path) = &reader.tunnel_runtime.analytics_reader {
+            let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(db_error)?;
+            db.execute_batch("BEGIN DEFERRED").map_err(db_error)?;
+            reader.db = Arc::new(Mutex::new(db));
+        }
+        let result = match kind {
+            Some(kind) => details(&reader, &scope, &f, kind)?,
+            None => summary(&reader, &scope)?,
+        };
+        Ok(Json(result))
+    })
+    .await
+    .map_err(db_error)?
+}
+
 pub async fn own(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(f): Query<Filter>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(summary(&state, &scope(&state, &headers, &f, false)?)?))
+    query(state, headers, f, false, None).await
 }
 pub async fn admin(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(f): Query<Filter>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(summary(&state, &scope(&state, &headers, &f, true)?)?))
+    query(state, headers, f, true, None).await
 }
 pub async fn own_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(f): Query<Filter>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(details(
-        &state,
-        &scope(&state, &headers, &f, false)?,
-        &f,
-        "request",
-    )?))
+    query(state, headers, f, false, Some("request")).await
 }
 pub async fn admin_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(f): Query<Filter>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(details(
-        &state,
-        &scope(&state, &headers, &f, true)?,
-        &f,
-        "request",
-    )?))
+    query(state, headers, f, true, Some("request")).await
 }
 pub async fn own_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(f): Query<Filter>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(details(
-        &state,
-        &scope(&state, &headers, &f, false)?,
-        &f,
-        "session",
-    )?))
+    query(state, headers, f, false, Some("session")).await
 }
 pub async fn admin_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(f): Query<Filter>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(details(
-        &state,
-        &scope(&state, &headers, &f, true)?,
-        &f,
-        "session",
-    )?))
+    query(state, headers, f, true, Some("session")).await
 }
 
 #[cfg(test)]

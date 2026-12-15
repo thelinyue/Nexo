@@ -99,9 +99,12 @@ async def http3(harness):
     async with connect("127.0.0.1", harness.ports["https"], configuration=config, create_protocol=H3Client) as client:
         assert client._quic.tls.alpn_negotiated == "h3"
         stream = client._quic.get_next_available_stream_id()
-        client.http.send_headers(stream_id=stream, headers=[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"secure.nexo-smoke.localhost"), (b":path", b"/")], end_stream=True)
+        # 与 HTTPS 验收使用同一公网入口，非 443 端口也是请求 authority 的一部分。
+        authority = f"secure.nexo-smoke.localhost:{harness.ports['https']}".encode("ascii")
+        client.http.send_headers(stream_id=stream, headers=[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", authority), (b":path", b"/")], end_stream=True)
         client.transmit()
-        assert await asyncio.wait_for(client.done, 10) == (b"200", b"nexo-real-origin\n")
+        status, body = await asyncio.wait_for(client.done, 10)
+        assert (status, body) == (b"200", b"nexo-real-origin\n"), (status, len(body))
 
 
 class MultiuserHarness(smoke.Harness):
@@ -222,12 +225,16 @@ class MultiuserHarness(smoke.Harness):
             active.sendall(b"delete-active-tcp")
             assert active.recv(100) == b"delete-active-tcp"
             result = self.api(f"admin/users/{user['user_id']}", "DELETE", {"confirm_username": "alice-renamed"})
-            assert result["deleted"] and not result["cleanup_pending"], result
+            assert result["deleted"] and isinstance(result["cleanup_pending"], bool), result
             closed(active)
             closed(ws)
         denied(lambda: alice.api("tunnels"), 401)
         denied(lambda: self.api(prefix + "/devices"), 404)
         denied(lambda: UserClient(self.url).api("auth/recover", "POST", {"recovery_code": final_recovery["token"], "new_password": "deleted-account-password"}), 401)
+        # 删除后立即验证断流和权限撤销。重载期间 Admin 连接可能关闭，只有收到
+        # 明确的待清理状态才允许后台协调重试；旧配置解除引用后必须真正删掉凭据。
+        if result["cleanup_pending"]:
+            smoke.wait_for(lambda: not secret_dir.exists(), "删除账号后自动清理域名凭据", timeout=20)
         assert not secret_dir.exists()
         try:
             with socket.create_connection(("127.0.0.1", self.ports["control"]), timeout=5) as raw:

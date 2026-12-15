@@ -397,6 +397,7 @@ fn realtime(state: &AppState, scope: Scope) -> Result<Json<Realtime>, ApiError> 
         .map_err(db_error)?
         .collect::<rusqlite::Result<HashSet<_>>>()
         .map_err(db_error)?;
+    drop(db);
     let mut rates = Rates::default();
     for ((tenant, tunnel), record) in &snapshot.records {
         if tenants.contains(tenant) && scope.includes(tenant, tunnel) {
@@ -499,6 +500,15 @@ fn history(state: &AppState, scope: Scope, filter: &Filter) -> Result<Json<Histo
         let (minute, bytes) = row.map_err(db_error)?;
         points[((minute - start) / step) as usize].bytes.add(bytes);
     }
+    drop(query);
+    let mut coverage: BTreeMap<i64, f64> = db
+        .prepare("SELECT minute,seconds FROM traffic_coverage WHERE minute>=?1 AND minute<?2")
+        .map_err(db_error)?
+        .query_map(params![start, end], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_error)?;
+    drop(db);
     for ((tenant, tunnel, minute), bytes) in &snapshot.pending {
         if *minute >= start
             && *minute < end
@@ -508,13 +518,6 @@ fn history(state: &AppState, scope: Scope, filter: &Filter) -> Result<Json<Histo
             points[((minute - start) / step) as usize].bytes.add(*bytes);
         }
     }
-    let mut coverage: BTreeMap<i64, f64> = db
-        .prepare("SELECT minute,seconds FROM traffic_coverage WHERE minute>=?1 AND minute<?2")
-        .map_err(db_error)?
-        .query_map(params![start, end], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(db_error)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(db_error)?;
     for (minute, seconds) in &snapshot.coverage {
         if *minute >= start && *minute < end {
             *coverage.entry(*minute).or_default() += seconds;

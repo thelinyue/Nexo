@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS relay_budgets (
 );
 CREATE TABLE IF NOT EXISTS relay_latency (
  device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,node_id TEXT NOT NULL REFERENCES relay_nodes(id),
- rtt_ms INTEGER NOT NULL, samples INTEGER NOT NULL DEFAULT 1, checked_at INTEGER NOT NULL,
+ rtt_ms INTEGER NOT NULL, samples INTEGER NOT NULL DEFAULT 1, checked_at INTEGER NOT NULL, jitter_ms INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(device_id,node_id)
 );
 CREATE TABLE IF NOT EXISTS relay_selection (

@@ -126,6 +126,25 @@ async fn public_https_can_use_plain_http_origin() {
 }
 
 #[tokio::test]
+async fn origin_tls_session_cache_is_scoped_to_the_verified_target() {
+    let mut svc = tunnel(9443, "https");
+    svc.tunnel_id = "cache-isolation".into();
+    svc.origin_tls_verification = Some("insecure_skip_verify".into());
+    let first = origin_tls::shared_config(&svc).unwrap();
+    assert!(Arc::ptr_eq(
+        &first,
+        &origin_tls::shared_config(&svc).unwrap()
+    ));
+    svc.origin_tls_server_name = Some("other.test".into());
+    assert!(!Arc::ptr_eq(
+        &first,
+        &origin_tls::shared_config(&svc).unwrap()
+    ));
+    svc.origin_tls_verification = Some("custom_ca".into());
+    assert!(origin_tls::shared_config(&svc).is_err());
+}
+
+#[tokio::test]
 async fn https_origin_verifies_trust_and_ip_identity() {
     let key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -147,10 +166,15 @@ async fn https_origin_verifies_trust_and_ip_identity() {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut desired = tunnel(listener.local_addr().unwrap().port(), "https");
+    desired.tunnel_id = "tls-resumption".into();
     let server = tokio::spawn(async move {
-        for _ in 0..4 {
+        for index in 0..6 {
             let (stream, _) = listener.accept().await.unwrap();
             if let Ok(mut stream) = acceptor.accept(stream).await {
+                assert_eq!(
+                    stream.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed),
+                    index == 2
+                );
                 let mut request = [0; 4];
                 if stream.read_exact(&mut request).await.is_ok() {
                     assert_eq!(&request, b"GET ");
@@ -172,6 +196,13 @@ async fn https_origin_verifies_trust_and_ip_identity() {
     // 用既有自定义 CA 能力为测试连接建立信任，不改动全局系统证书。
     desired.origin_tls_verification = Some("custom_ca".into());
     desired.origin_ca_pem = Some(ca.pem());
+    // 同一目标第二次连接必须实际恢复 TLS 会话；修订变化后重新验证证书。
+    for _ in 0..2 {
+        let mut stream = connect_origin(&desired).await.unwrap();
+        stream.write_all(b"GET ").await.unwrap();
+        stream.read_to_end(&mut Vec::new()).await.unwrap();
+    }
+    desired.revision += 1;
     let mut stream = connect_origin(&desired).await.unwrap();
     stream.write_all(b"GET ").await.unwrap();
     let mut response = String::new();

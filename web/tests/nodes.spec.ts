@@ -18,7 +18,9 @@ async function setup(page: import("@playwright/test").Page, admin = true) {
 }
 
 test("节点卡片展示实测范围、历史延迟和待测速，筛选及窄屏无溢出", async ({ page }, info) => {
-  await setup(page);
+  const { nodes } = await setup(page);
+  Object.assign(nodes[0].latencies[0], { jitter_ms: 7 });
+  Object.assign(nodes[0], { services: [{ id: "t-1", name: "媒体中心", quality_score: 39, selection_reason: "首次选择健康入口" }] });
   await page.goto("/#/nodes");
   const hk = page.getByRole("article", { name: "香港 VPS", exact: true });
   await expect(hk).toContainText("32–68 ms");
@@ -27,6 +29,9 @@ test("节点卡片展示实测范围、历史延迟和待测速，筛选及窄�
   await expect(detail).toContainText("设备到节点");
   await detail.getByText("逐设备延迟（2）").click();
   await expect(detail).toContainText("设备 NAS");
+  await expect(detail).toContainText("抖动 7 ms");
+  await expect(detail).toContainText("综合评分 39");
+  await expect(detail).toContainText("选中原因：首次选择健康入口");
   await expect(detail).toContainText("32 ms");
   await detail.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(page.getByRole("article", { name: "日本 VPS" })).toContainText("已过期");
@@ -64,7 +69,7 @@ test("普通用户可读延迟和申请节点，不能操作维护", async ({ pa
   await expect(dialog.getByRole("button", { name: "移除节点" })).toHaveCount(0);
 });
 
-test("回源延迟优先与手动首选可编辑，IPv6 开关独立保留", async ({ page }) => {
+test("智能优选与手动首选可编辑，IPv6 开关独立保留", async ({ page }) => {
   const { state } = await setup(page);
   state.tunnels[0].node_ids = ["hk", "jp"];
   state.tunnels[0].distribution_mode = "latency";
@@ -72,7 +77,7 @@ test("回源延迟优先与手动首选可编辑，IPv6 开关独立保留", asy
   await page.getByRole("button", { name: "编辑服务", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "编辑服务" });
   await expect(dialog.getByRole("combobox", { name: "选择策略", exact: true })).toHaveAttribute("value", "latency");
-  await expect(dialog.getByRole("combobox", { name: "选择策略", exact: true })).toContainText("回源延迟优先");
+  await expect(dialog.getByRole("combobox", { name: "选择策略", exact: true })).toContainText("智能优选");
   await expect(dialog.getByRole("switch", { name: "IPv6 直连" })).toBeEnabled();
   await selectServiceOption(dialog.getByRole("combobox", { name: "选择策略", exact: true }), "主备切换");
   await selectServiceOption(dialog.getByRole("combobox", { name: "首选节点", exact: true }), "香港 VPS");
@@ -356,7 +361,7 @@ test("管理员审批保存当前工作空间分配，未授权节点不进入�
   await expect(service.getByLabel(/日本 VPS/)).toHaveCount(0);
 });
 
-for (const [mode, label] of [["single", "单节点"], ["dns", "DNS 分流"], ["latency", "回源延迟优先"], ["manual", "主备切换"]]) {
+for (const [mode, label] of [["single", "单节点"], ["dns", "DNS 分流"], ["latency", "智能优选"], ["manual", "主备切换"]]) {
   test(`服务节点策略 ${label} 保存后正确回填`, async ({ page }, info) => {
     const { state } = await setup(page);
     Object.assign(state.tunnels[0], { node_ids: ["hk", "us"], distribution_mode: "latency", preferred_node_id: "hk" });
@@ -364,8 +369,8 @@ for (const [mode, label] of [["single", "单节点"], ["dns", "DNS 分流"], ["l
     await page.getByRole("button", { name: "编辑服务", exact: true }).click();
     const editor = page.getByRole("dialog", { name: "编辑服务" });
     const source = editor.getByRole("combobox", { name: "节点来源", exact: true });
-    await expect(source).toContainText("手动选择");
-    await expect(source.locator(".placeholder")).toHaveCount(0);
+    // 没有任何可选组时默认手动选择，不展示只有一个选项的来源控件。
+    await expect(source).toHaveCount(0);
     await selectServiceOption(editor.getByRole("combobox", { name: "选择策略", exact: true }), label);
     if (mode === "manual") {
       await selectServiceOption(editor.getByRole("combobox", { name: "首选节点", exact: true }), "美国 VPS");

@@ -127,17 +127,30 @@ pub fn target(protocol: &str, address: &str, port: u16) -> String {
     format!("{protocol}://{host}:{port}")
 }
 
-/// 直连变更只同步域名配置；混合批次仅在包含穿透时通知 Agent。
-pub async fn changed(state: &AppState, has_tunnels: bool) -> Result<(), ApiError> {
-    if has_tunnels {
-        state
-            .tunnel_runtime
-            .changed(state)
-            .await
-            .map_err(db_error)?;
+/// 事务提交后只能报告同步进度，不能让调用者误以为保存失败并重复提交。
+pub async fn sync_pending(state: &AppState, has_tunnels: bool) -> bool {
+    match changed(state, has_tunnels).await {
+        Ok(complete) => !complete,
+        Err(error) => {
+            tracing::warn!("服务配置已提交，运行时同步尚未完成：{}", error.message);
+            true
+        }
     }
-    domain_runtime::reconcile(state).await.map_err(db_error)?;
-    refresh_status(state).map_err(db_error)
+}
+
+/// 直连变更只同步域名配置；混合批次仅在包含穿透时通知 Agent。
+pub async fn changed(state: &AppState, has_tunnels: bool) -> Result<bool, ApiError> {
+    // 一条链路失败时仍尝试其他链路，尤其不能漏掉已删除服务的路由清理。
+    let tunnels = if has_tunnels {
+        state.tunnel_runtime.changed(state).await
+    } else {
+        Ok(())
+    };
+    let domains = domain_runtime::reconcile(state).await;
+    let status = refresh_status(state);
+    let complete = tunnels.and(domains).map_err(db_error)?;
+    status.map_err(db_error)?;
+    Ok(complete)
 }
 
 /// “ready”在反代中只表示当前目标路由和公网证书已生效，不探测业务健康。

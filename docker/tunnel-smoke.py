@@ -3,6 +3,7 @@
 import argparse
 import base64
 import concurrent.futures
+import gzip
 import hashlib
 import http.client
 import http.cookiejar
@@ -41,14 +42,44 @@ class Echo(socketserver.BaseRequestHandler):
 
 class Origin(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    cancelled = threading.Event()
 
     def handle(self):
         try:
             super().handle()
-        except ConnectionResetError:
+        except (ConnectionResetError, ConnectionAbortedError):
             pass  # 重启或停用时，既有回源连接会被主动关闭。
 
     def do_GET(self):
+        if self.path == "/logo.svg":
+            payload = b"<svg>" + b" " * 4096 + b"</svg>"
+            self.send_response(200)
+            self.send_header("Cache-Control", "public, max-age=60")
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if self.path == "/seek.js" and self.headers.get("Range"):
+            # 使用静态资源后缀，确认 Range 优先于压缩及重试分支。
+            start, end = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            if self.headers.get("If-Range") != '"media"' or end >= 67108864:
+                self.send_error(416)
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/67108864")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("X-Origin-Port", str(self.client_address[1]))
+            self.end_headers()
+            try:
+                for offset in range(start, end + 1, 65536):
+                    block = bytes(range(256)) * 257
+                    self.wfile.write(block[offset % 256:offset % 256 + min(65536, end - offset + 1)])
+                    if end - start > 65536:
+                        time.sleep(0.005)
+            except ConnectionError:
+                self.cancelled.set()
+            return
         if self.headers.get("Upgrade", "").lower() == "websocket":
             accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
             self.send_response(101)
@@ -154,6 +185,7 @@ def exchange(public_port, payload):
 class Harness:
     def __init__(self, args):
         self.args = args
+        self.transport = getattr(args, "transport", None)
         self.root = Path(tempfile.mkdtemp(prefix="nexo-e2e-"))
         self.ports = {key: port() for key in ["api", "control", "data", "admin", "http", "https", "https_default", "public"]}
         assert len(set(self.ports.values())) == len(self.ports)
@@ -292,10 +324,13 @@ class Harness:
         wait_for(started, "Server 启动")
 
     def start_agent(self, token="", directory="agent"):
-        self.agent = self.launch(directory, self.args.agent_bin, {
+        settings = {
             "server_url": self.url, "data_dir": str(self.root / directory), "enrollment_token": token,
             "control_endpoint": f"127.0.0.1:{self.ports['control']}", "tunnel_endpoint": f"127.0.0.1:{self.ports['data']}",
-        })
+        }
+        if self.transport:
+            settings["stream_transport"] = self.transport
+        self.agent = self.launch(directory, self.args.agent_bin, settings)
         return self.agent
 
     def stop_server(self):
@@ -328,6 +363,69 @@ class Harness:
             response.begin()
             return response.status, response.read()
 
+    def verify_transport(self, device, tcp):
+        path = f"devices/{device}/transport"
+        initial = self.api(path)
+        assert initial["supported"] and initial["online"] and initial["mode"] is None
+
+        def observed(mode, active=False):
+            report = self.api(path).get("report")
+            if not report or report["effective_mode"] != mode:
+                return False
+            for link in report["links"]:
+                if link["node_id"] != "local" or not link["tcp_lanes"]:
+                    continue
+                if link["quic"] != ("ready" if mode == "quic" else "disabled"):
+                    continue
+                if not active or any(f["service_id"] == tcp["id"] and f["quic"] == (mode == "quic") and f["compressed"] for f in link["flows"]):
+                    return True
+            return False
+
+        for mode in ["tcp", "quic"]:
+            assert self.api(path, "PUT", {"mode": mode})["mode"] == mode
+            wait_for(lambda current=mode: observed(current), f"应用 {mode} 设置")
+            with socket.create_connection(("127.0.0.1", self.ports["public"]), timeout=8) as stream:
+                stream.sendall(b"sample")
+                assert stream.recv(6) == b"sample"
+                wait_for(lambda current=mode: observed(current, True), f"采样 {mode} 业务流")
+        assert self.api(path, "PUT", {"mode": "inherit"})["mode"] is None
+        self.check("设备策略在线切换 TCP / QUIC、业务流及压缩采样、恢复本机配置")
+
+    def verify_seeks(self):
+        def read_range(start, end, cancel=False):
+            with socket.create_connection(("127.0.0.1", self.ports["http"]), timeout=8) as stream:
+                stream.sendall((f'GET /seek.js HTTP/1.1\r\nHost: web.nexo-smoke.localhost\r\n'
+                                f'Range: bytes={start}-{end}\r\nIf-Range: "media"\r\n'
+                                'Accept-Encoding: gzip\r\nConnection: close\r\n\r\n').encode())
+                with http.client.HTTPResponse(stream) as response:
+                    response.begin()
+                    if end >= 67108864:
+                        assert response.status == 416
+                        response.read()
+                        return None
+                    assert response.status == 206
+                    assert response.getheader("Content-Range") == f"bytes {start}-{end}/67108864"
+                    assert response.getheader("Content-Encoding") is None
+                    size = 1024 if cancel else end - start + 1
+                    assert response.read(size) == bytes(i % 256 for i in range(start, start + size))
+                    return response.getheader("X-Origin-Port")
+
+        Origin.cancelled.clear()
+        read_range(0, 67108863, cancel=True)
+        ports = [read_range(i, i + 8191) for i in (1025, 48000003, 17, 321009)]
+        assert all(ports) and len(set(ports)) < len(ports), "未复用 Range 回源连接"
+        assert Origin.cancelled.wait(4), "客户端取消后源站仍在发送旧视频片段"
+        read_range(67108864, 67108865)
+        client = http.client.HTTPConnection("127.0.0.1", self.ports["http"], timeout=8)
+        try:
+            client.request("GET", "/logo.svg", headers={"Host": "web.nexo-smoke.localhost", "Accept-Encoding": "gzip"})
+            response = client.getresponse()
+            assert response.getheader("Content-Encoding") == "gzip"
+            assert gzip.decompress(response.read()) == b"<svg>" + b" " * 4096 + b"</svg>"
+        finally:
+            client.close()
+        self.check("拖动播放位置保留 Range/If-Range、复用回源连接、取消旧下载")
+
     def run(self):
         started_at = int(time.time())
         echo = EchoServer(("127.0.0.1", 0), Echo)
@@ -356,7 +454,9 @@ class Harness:
             assert web["public_address"] == f"http://web.nexo-smoke.localhost:{self.ports['http']}"
             assert secure["public_address"] == f"https://secure.nexo-smoke.localhost:{self.ports['https']}"
             for tunnel in [tcp, web, secure]:
-                wait_for(lambda: self.ready(tunnel["id"]), f"{tunnel['protocol']} 服务就绪")
+                wait_for(lambda t=tunnel: self.ready(t["id"]), f"{tunnel['protocol']} 服务就绪")
+            if self.transport == "quic":
+                wait_for(lambda: any("QUIC 可靠流已就绪".encode() in log.read_bytes() for log in self.root.glob("server-*.log")), "可靠 QUIC 握手")
             if os.name != "nt":
                 runtime = self.root / "runtime"
                 for directory in [runtime, runtime / "tunnel-sockets"]:
@@ -374,7 +474,9 @@ class Harness:
             self.check("TCP 8 MiB 双向传输、背压与半关闭")
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(lambda i: exchange(self.ports["public"], bytes([i]) * 131072), range(8)))
-            self.check("8 条并发 Yamux 逻辑流互不串流")
+            if self.transport == "quic":
+                assert any("业务流使用 QUIC".encode() in log.read_bytes() for log in self.root.glob("server-*.log"))
+            self.check("8 条并发逻辑流互不串流")
             assert self.web("web.nexo-smoke.localhost") == (200, b"nexo-real-origin\n")
             assert self.web("secure.nexo-smoke.localhost", True) == (200, b"nexo-real-origin\n")
             status, body = self.web("secure.nexo-smoke.localhost", True, "/large")
@@ -403,6 +505,9 @@ class Harness:
             assert entries and all("?" not in entry["path"] and "visitor" not in entry for entry in entries)
             assert "nexo-private-acceptance" not in json.dumps(entries)
             self.check("天眼真实 HTTP/HTTPS 请求、TCP 双向精确计数、会话和查询参数脱敏")
+            # 分析事件和流量独立批量落库，等最后一次公网请求的流量采样后再取直连基线。
+            sent_at = int(time.time())
+            wait_for(lambda: (traffic()["sampled_at"] or 0) > sent_at, "公网请求计量完成")
             baseline = traffic()
             direct = http.client.HTTPConnection("127.0.0.1", origin.server_address[1], timeout=10)
             direct.request("GET", "/")
@@ -584,6 +689,9 @@ class Harness:
                     return db.execute("SELECT COALESCE(SUM(to_origin),0),COALESCE(SUM(to_public),0) FROM traffic_minutes").fetchone()
             # 续签钩子也会重启 Server；在任何强制结束之前等待本轮大流量落库。
             wait_for(lambda: persisted_traffic()[0] >= 9 * 1024 * 1024, "流量分钟批次落库", timeout=75)
+            self.verify_seeks()
+            if getattr(self.args, "verify_transport", False):
+                self.verify_transport(device, tcp)
             self.verify_direct_analytics(device, tcp, secure)
             self.before_restart(device, tcp, secure)
             before = (self.root / "agent/identity.json").read_bytes()
@@ -670,6 +778,8 @@ def main():
     parser.add_argument("--server-test-bin", help="cargo test --no-run 生成的 nexo-server 测试程序；仅此程序支持本地 DNS 夹具")
     parser.add_argument("--agent-test-bin", help="可选的 Agent 测试程序，追加 IPv6 回环采集到控制器的跨进程验收")
     parser.add_argument("--agent-bin", required=True)
+    parser.add_argument("--transport", choices=["auto", "tcp", "quic"])
+    parser.add_argument("--verify-transport", action="store_true", help="在线切换设备模式并校验活跃流上报")
     parser.add_argument("--caddy-bin", required=True)
     parser.add_argument("--report")
     args = parser.parse_args()

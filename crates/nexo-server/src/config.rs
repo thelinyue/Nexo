@@ -31,6 +31,7 @@ pub struct Direct {
     pub relay_ipv4: Option<std::net::Ipv4Addr>,
     pub acme_directory: String,
     pub probe_enabled: bool,
+    pub probe_failover: bool,
 }
 impl Default for Direct {
     fn default() -> Self {
@@ -38,6 +39,7 @@ impl Default for Direct {
             relay_ipv4: None,
             acme_directory: "https://acme-v02.api.letsencrypt.org/directory".into(),
             probe_enabled: false,
+            probe_failover: false,
         }
     }
 }
