@@ -31,7 +31,8 @@ jobs:
           node --check docker/recovery-smoke.mjs
       - name: 原生节点安装和更新助手检查
         run: |
-          bash -n docker/install-node.sh docker/build-node.sh
+          bash -n docker/install-node.sh
+          bash -n docker/build-node.sh
           python3 -m unittest docker/test_node_updater.py
           docker run --rm --network none -e NEXO_INSTALLER_TEST=1 -v "$PWD:/src:ro" python:3.12-bookworm python3 /src/docker/test_node_installer.py
       - name: 发布规则测试
@@ -45,6 +46,7 @@ jobs:
         working-directory: web
         run: |
           npm ci --ignore-scripts
+          npm run typecheck
           npm run test:host
       - name: 工作区差异检查
         run: git diff --check

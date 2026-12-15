@@ -37,7 +37,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   node-packages:
-    needs: [scope, verify]
+    needs: scope
     if: needs.scope.outputs.node == 'true' && needs.scope.outputs.published == 'false'
     strategy:
       fail-fast: false
@@ -61,9 +61,48 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # 只读构建和 CI 并行；同一次运行的镜像归档通过检查后才可进入有写权限的作业。
+  build-images:
+    needs: scope
+    if: needs.scope.outputs.images != '[]' && needs.scope.outputs.published == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        component: ${{ fromJSON(needs.scope.outputs.images) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.${{ matrix.component }}
+          platforms: linux/amd64
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
+          tags: ghcr.io/thelinyue/nexo-${{ matrix.component }}:${{ needs.scope.outputs.version }}
+          build-args: |
+            NEXO_VERSION=${{ needs.scope.outputs.version }}
+            NEXO_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=nexo-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=nexo-${{ matrix.component }},ignore-error=true
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: oci-${{ matrix.component }}
+          path: ${{ runner.temp }}/image.tar
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
   images:
-    needs: [scope, verify]
-    if: needs.scope.outputs.images != '[]'
+    needs: [scope, verify, build-images, node-packages]
+    # 已发布版本只检查原镜像，绝不覆盖；未选中的节点作业允许跳过。
+    if: >-
+      ${{ !cancelled() && needs.scope.result == 'success' && needs.verify.result == 'success' &&
+          needs.scope.outputs.images != '[]' &&
+          (needs.scope.outputs.published == 'true' || (needs.build-images.result == 'success' &&
+          (needs.scope.outputs.node == 'false' || needs.node-packages.result == 'success'))) }}
     strategy:
       fail-fast: false
       matrix:
@@ -118,24 +157,28 @@ jobs:
             exit 1
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - name: 准备 Docker Buildx
+      - name: 取得本次构建的 OCI 镜像
         if: steps.existing.outputs.digest == ''
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: 构建并上传数字版本镜像
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: oci-${{ matrix.component }}
+          path: ${{ runner.temp }}/oci
+      - name: 校验镜像身份并上传数字版本
         if: steps.existing.outputs.digest == ''
         id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/Dockerfile.${{ matrix.component }}
-          platforms: linux/amd64
-          push: true
-          tags: ghcr.io/thelinyue/nexo-${{ matrix.component }}:${{ needs.scope.outputs.version }}
-          build-args: |
-            NEXO_VERSION=${{ needs.scope.outputs.version }}
-            NEXO_REVISION=${{ github.sha }}
-          cache-from: type=gha,scope=nexo-${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=nexo-${{ matrix.component }}
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          src="oci-archive:$RUNNER_TEMP/oci/image.tar"
+          skopeo inspect --config "$src" | jq -e --arg rev "$REVISION" --arg ver "$VERSION" '
+            .os == "linux" and .architecture == "amd64" and
+            .config.Labels["org.opencontainers.image.revision"] == $rev and
+            .config.Labels["org.opencontainers.image.version"] == $ver'
+          skopeo copy --all --digestfile "$RUNNER_TEMP/digest" "$src" "docker://ghcr.io/thelinyue/nexo-$COMPONENT:$VERSION"
+          echo "digest=$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_OUTPUT"
       - name: 记录发布镜像摘要
         env:
           DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
