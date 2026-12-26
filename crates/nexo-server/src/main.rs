@@ -1310,7 +1310,7 @@ async fn create_domain(
     let id = Uuid::new_v4().to_string();
     let tx = connection.unchecked_transaction().map_err(db_error)?;
     tx.execute("INSERT INTO public_domains (id,tenant_id,domain,is_primary,https_enabled,apply_status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'pending',?6,?6)",params![id,session.tenant_id,domain,(primary==0) as i64,input.https_enabled.unwrap_or(true) as i64,unix_now()]).map_err(|error| {
-        if matches!(&error, rusqlite::Error::SqliteFailure(code, _) if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE) {
+        if matches!(&error, rusqlite::Error::SqliteFailure(code, _) if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE) {
             ApiError::new(StatusCode::CONFLICT, "域名已存在，请使用其他域名")
         } else {
             db_error(error)

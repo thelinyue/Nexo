@@ -49,6 +49,8 @@ export default defineConfig({
         ],
       },
       injectManifest: {
+        // 经典 Service Worker 直接生成单文件，避开 ES 构建路径的 inlineDynamicImports。
+        rollupFormat: "iife",
         globPatterns: ["**/*.{js,css,html,png,webp,svg,ico}"],
       },
     }),

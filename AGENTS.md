@@ -2,7 +2,7 @@
 
 ## 开发与验证
 
-- `.github/workflows/ci.yml` 固定 Rust 1.100.0（含 `rustfmt`、`clippy`）和 Node.js 26.13.1。CI 由 `v*` 标签触发的 Release 调用；普通分支推送不会自动跑这套检查。
+- `.github/workflows/ci.yml` 固定 Rust 1.100.1（含 `rustfmt`、`clippy`）和 Node.js 26.15.1。CI 由 `v*` 标签触发的 Release 调用；普通分支推送不会自动跑这套检查。
 - 根目录 Rust 检查：`cargo fmt --all -- --check` → `cargo test --workspace --locked` → `cargo clippy --workspace --all-targets --locked -- -D warnings`。定向用 `cargo test -p nexo-server --locked <测试名片段>`，去掉过滤词即跑整个包。
 - 在 `web/` 运行 `npm ci --ignore-scripts` 和 `npm run build`；构建只跑 Vite，不做独立 TypeScript 类型检查。首次跑浏览器测试用 `npx playwright install chromium webkit`。定向示例：`npm run test:e2e -- tests/tunnel.spec.ts --project=desktop-dark`。
 - Playwright 在 `127.0.0.1:4173` 构建并预览产物，本机若端口已有服务会复用；业务测试用 `web/tests/api-mocks.ts` 等拦截 API，不启动 Rust Server。按 CI 分开跑 `npm run test:e2e -- --grep-invert "真实复制地址"` 和 `npm run test:e2e -- tests/clipboard.spec.ts --workers=1`。

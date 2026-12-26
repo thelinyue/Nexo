@@ -180,11 +180,13 @@ impl Authority {
         Ok(params.signed_by(&request.public_key, &issuer)?.pem())
     }
     pub fn server_config(&self) -> Result<Arc<rustls::ServerConfig>> {
-        let verifier =
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(&self.ca_pem)?))
-                .build()?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots(&self.ca_pem)?),
+            nexo_core::tls_provider(),
+        )
+        .build()?;
         Ok(Arc::new(
-            rustls::ServerConfig::builder()
+            nexo_core::tls_server_builder()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(
                     certificates(&self.server_pem)?,
@@ -222,7 +224,7 @@ pub fn validate_https_certificate(chain: &str, key: &str, hostname: &str, now: i
         &rustls::pki_types::ServerName::try_from(hostname)?,
     )
     .context("HTTPS 证书不覆盖当前服务域名")?;
-    rustls::ServerConfig::builder()
+    nexo_core::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(certificates, private_key(key)?)
         .context("HTTPS 证书与私钥不匹配")?;
@@ -240,15 +242,19 @@ pub fn roots(pem: &str) -> Result<rustls::RootCertStore> {
 }
 pub fn client_config(ca: &str, cert: &str, key: &str) -> Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(
-        rustls::ClientConfig::builder()
+        nexo_core::tls_client_builder()
             .with_root_certificates(roots(ca)?)
             .with_client_auth_cert(certificates(cert)?, private_key(key)?)?,
     ))
 }
 pub fn node_server_config(ca: &str, cert: &str, key: &str) -> Result<Arc<rustls::ServerConfig>> {
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(ca)?)).build()?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots(ca)?),
+        nexo_core::tls_provider(),
+    )
+    .build()?;
     Ok(Arc::new(
-        rustls::ServerConfig::builder()
+        nexo_core::tls_server_builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(certificates(cert)?, private_key(key)?)?,
     ))

@@ -43,7 +43,7 @@ pub fn shared_config(tunnel: &TunnelDesiredState) -> Result<Arc<rustls::ClientCo
 }
 
 pub fn client_config(tunnel: &TunnelDesiredState) -> Result<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder();
+    let builder = nexo_core::tls_client_builder();
     match tunnel
         .origin_tls_verification
         .as_deref()
@@ -51,9 +51,9 @@ pub fn client_config(tunnel: &TunnelDesiredState) -> Result<rustls::ClientConfig
     {
         "insecure_skip_verify" => Ok(builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipOriginVerification(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))))
+            .with_custom_certificate_verifier(Arc::new(SkipOriginVerification(
+                nexo_core::tls_provider(),
+            )))
             .with_no_client_auth()),
         mode => {
             let roots = match mode {

@@ -881,7 +881,7 @@ async fn acme_dns01_issues_agent_csr_and_keeps_valid_chain_during_renewal_failur
                     reply.add_answer(DnsRecord::from_rdata(
                         query.name().clone(),
                         1,
-                        RData::TXT(TXT::new(vec![record.value.clone()])),
+                        RData::TXT(TXT::try_new(std::iter::once(record.value.as_bytes())).unwrap()),
                     ));
                 }
             }
@@ -963,7 +963,7 @@ async fn acme_dns01_issues_agent_csr_and_keeps_valid_chain_during_renewal_failur
         panic!("证书签发失败 {error:?}")
     };
     let private = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-    rustls::ServerConfig::builder()
+    nexo_core::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(
             nexo_tunnel::identity::certificates(&chain).unwrap(),

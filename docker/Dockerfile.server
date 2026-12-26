@@ -1,5 +1,5 @@
 # Nexo Server 镜像：Rust API/Web/Tunnel + Caddy 公网入口。
-FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS web-build
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS web-build
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -7,7 +7,7 @@ COPY web/ ./
 COPY compose.agent.yml /src/compose.agent.yml
 RUN npm run build
 
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS rust-build
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY release-manifest.json ./
@@ -19,7 +19,7 @@ COPY web/src/data/hd-icons.json ./web/src/data/hd-icons.json
 COPY --from=web-build /src/web/dist ./web/dist
 RUN cargo build --release --locked -p nexo-server
 
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS caddy-base
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS caddy-base
 ARG CADDY_VERSION=2.11.9
 ARG XCADDY_VERSION=0.4.7
 ENV CGO_ENABLED=0
@@ -44,7 +44,7 @@ RUN /go/bin/xcaddy build "v${CADDY_VERSION}" \
     && /usr/local/bin/caddy version | grep -q "v${CADDY_VERSION}" \
     && /usr/local/bin/caddy list-modules | grep -q "dns.providers.cloudflare"
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG NEXO_VERSION=0.2.13
 ARG NEXO_REVISION=unknown
 ARG TARGETARCH=amd64

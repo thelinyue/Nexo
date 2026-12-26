@@ -37,7 +37,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
-instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }
+instant-acme = { version = "0.8.5", default-features = false, features = ["aws-lc-rs", "hyper-rustls"] }
 hmac = "0.13"
 sha1 = "0.11"
 base64.workspace = true

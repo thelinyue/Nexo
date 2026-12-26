@@ -82,10 +82,9 @@ async fn http_checks_host_identity_status_and_body_limit() {
 
 #[tokio::test]
 async fn tls_requires_a_trusted_certificate_for_the_business_hostname() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let generated = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
     let root = reqwest::Certificate::from_pem(generated.cert.pem().as_bytes()).unwrap();
-    let config = rustls::ServerConfig::builder()
+    let config = nexo_core::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![generated.cert.der().clone()],

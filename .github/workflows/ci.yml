@@ -16,8 +16,8 @@ jobs:
 
       - name: 安装固定 Rust 工具链
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
-          rustup default 1.100.0
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.100.1
 
       - name: Rust 格式检查
         run: cargo fmt --all -- --check
@@ -37,9 +37,9 @@ jobs:
           docker run --rm --network none -e NEXO_INSTALLER_TEST=1 -v "$PWD:/src:ro" python:3.12-bookworm python3 /src/docker/test_node_installer.py
       - name: 发布规则测试
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 26.13.1
+          node-version: 26.15.1
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: 使用宿主机验证部署命令
@@ -78,9 +78,9 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 26.13.1
+          node-version: 26.15.1
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: 安装 Web 依赖

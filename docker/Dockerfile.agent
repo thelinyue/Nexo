@@ -1,5 +1,5 @@
 # Nexo Agent 镜像：包含 Tunnel 运行时与按需启动的 IPv6 直连 Caddy。
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS rust-build
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -7,11 +7,11 @@ COPY config ./config
 COPY migrations ./migrations
 RUN cargo build --release --locked -p nexo-agent
 
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS caddy-build
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS caddy-build
 RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7 \
     && /go/bin/xcaddy build v2.11.9 --output /usr/local/bin/caddy
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG NEXO_VERSION=0.2.13
 ARG NEXO_REVISION=unknown
 RUN apt-get update \

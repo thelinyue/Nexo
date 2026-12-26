@@ -220,7 +220,7 @@ async fn direct_forwarder_verifies_https_origin_before_transferring_bytes() {
     svc.tunnel.origin_tls_server_name = Some(svc.hostname.clone());
     svc.tunnel.origin_tls_verification = Some("custom_ca".into());
     svc.tunnel.origin_ca_pem = Some(cert.pem());
-    let tls = rustls::ServerConfig::builder()
+    let tls = nexo_core::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.der().clone()],

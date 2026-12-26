@@ -719,7 +719,7 @@ async fn run_data(
     // 其他通道只在主连接明确协商成功后启动。任务由本设备/节点的 JoinSet 持有，
     // 控制会话结束时一起退出；单条数据连接重建不影响其他连接的业务流。
     let mut group = [0; 16];
-    if rustls::crypto::ring::default_provider()
+    if nexo_core::tls_provider()
         .secure_random
         .fill(&mut group)
         .is_err()

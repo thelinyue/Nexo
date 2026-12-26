@@ -367,7 +367,7 @@ async fn real_caddy_direct_proxy_lifecycle_tls_websocket_and_quota_isolation() {
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let cert_path = root.join("test-origin.crt");
     fs::write(&cert_path, cert.cert.pem()).unwrap();
-    let tls_config = rustls::ServerConfig::builder()
+    let tls_config = nexo_core::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],

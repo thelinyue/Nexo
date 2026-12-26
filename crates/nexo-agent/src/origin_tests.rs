@@ -156,7 +156,7 @@ async fn https_origin_verifies_trust_and_ip_identity() {
         .unwrap()
         .signed_by(&server_key, &issuer)
         .unwrap();
-    let config = rustls::ServerConfig::builder()
+    let config = nexo_core::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.der().clone()],
@@ -233,7 +233,9 @@ async fn insecure_origin_accepts_expired_certificate_on_tls12_and_tls13() {
         params.not_before = rcgen::date_time_ymd(2020, 1, 1);
         params.not_after = rcgen::date_time_ymd(2021, 1, 1);
         let cert = params.self_signed(&key).unwrap();
-        let config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+        let config = rustls::ServerConfig::builder_with_provider(nexo_core::tls_provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
@@ -289,10 +291,15 @@ async fn insecure_origin_still_rejects_invalid_tls_handshake_signature() {
         let wrong_key = KeyPair::generate().unwrap();
         let wrong_der =
             rustls::pki_types::PrivatePkcs8KeyDer::from(wrong_key.serialize_der()).into();
-        let signing_key = rustls::crypto::ring::sign::any_supported_type(&wrong_der).unwrap();
+        let signing_key = nexo_core::tls_provider()
+            .key_provider
+            .load_private_key(wrong_der)
+            .unwrap();
         // 故意让证书和签名密钥不一致，验证跳过身份检查不会跳过 TLS 握手签名检查。
         let certified = rustls::sign::CertifiedKey::new(vec![cert.der().clone()], signing_key);
-        let config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+        let config = rustls::ServerConfig::builder_with_provider(nexo_core::tls_provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(WrongKeyResolver(Arc::new(certified))));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -351,7 +358,7 @@ async fn private_https_origin_supports_websocket_upgrade_and_frames() {
         .unwrap()
         .signed_by(&server_key, &issuer)
         .unwrap();
-    let config = rustls::ServerConfig::builder()
+    let config = nexo_core::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.der().clone()],
@@ -412,7 +419,7 @@ async fn https_origin_accepts_explicitly_trusted_self_signed_certificate() {
         .unwrap()
         .self_signed(&key)
         .unwrap();
-    let config = rustls::ServerConfig::builder()
+    let config = nexo_core::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.der().clone()],

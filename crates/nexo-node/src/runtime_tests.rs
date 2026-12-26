@@ -125,7 +125,6 @@ async fn metered_mtls_nodes_count_both_directions_and_isolate_revocation() {
     mtls_scenario(true).await;
 }
 async fn mtls_scenario(metered: bool) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let authority = identity::Authority::generate().unwrap();
     let agent_key = rcgen::KeyPair::generate().unwrap();
     let agent_cert = authority.issue_device(&csr(&agent_key), "agent").unwrap();

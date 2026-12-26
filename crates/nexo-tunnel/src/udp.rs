@@ -411,7 +411,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
         )
         .unwrap();
-        let tls = rustls::ClientConfig::builder()
+        let tls = nexo_core::tls_client_builder()
             .with_root_certificates(identity::roots(&authority.ca_pem).unwrap())
             .with_no_client_auth();
         let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();

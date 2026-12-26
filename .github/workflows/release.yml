@@ -51,8 +51,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup default 1.100.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
           bash docker/build-node.sh
       - uses: actions/upload-artifact@v7.0.2
         with:

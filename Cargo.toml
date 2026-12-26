@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.30"
+version = "0.2.31"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -29,11 +29,11 @@ ipnet = { version = "2", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rand = "0.10"
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls-no-provider"] }
-rcgen = { version = "0.14", features = ["x509-parser"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 # SQLite INTEGER 保持现有编码，超出有符号 64 位范围的计数仍按错误处理。
-rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
@@ -43,10 +43,10 @@ socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["compat", "codec", "rt"] }
 yamux = "0.14"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 tower-http = { version = "0.7", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["chrono", "env-filter", "fmt"] }

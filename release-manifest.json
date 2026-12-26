@@ -1,6 +1,6 @@
 {
-  "version": "0.2.30",
-  "node_version": "0.2.30",
+  "version": "0.2.31",
+  "node_version": "0.2.31",
   "components": [
     "server",
     "agent",
