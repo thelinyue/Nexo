@@ -72,7 +72,8 @@ jobs:
         shard: [1, 2, 3]
     container:
       image: mcr.microsoft.com/playwright:v${{ needs.browser-version.outputs.version }}-noble
-      options: --ipc=host
+      # 回收预览进程，避免下一轮剪贴板验收把僵尸进程识别为仍在运行的 Vite。
+      options: --init --ipc=host
     defaults:
       run:
         working-directory: web

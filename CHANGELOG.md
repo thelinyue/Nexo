@@ -2,10 +2,10 @@
 
 本项目使用 [Semantic Versioning](https://semver.org/) 记录公开版本。
 
-## [0.2.31]
+## [0.2.32]
 
 - Server、Agent 和独立节点支持 TLS 1.3 混合密钥交换，兼容旧端和已有设备身份。
-- 更新网络、证书、SQLite 和地域解析组件，调整 PWA 离线缓存脚本的构建方式。详见 [v0.2.31 发布说明](docs/releases/v0.2.31.md)。
+- 更新网络、证书、SQLite 和地域解析组件，调整 PWA 离线缓存脚本的构建方式。详见 [v0.2.32 发布说明](docs/releases/v0.2.32.md)。
 
 ## [0.2.30]
 
